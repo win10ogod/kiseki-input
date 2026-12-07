@@ -9,6 +9,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--write-sums", type=Path, help="Optional combined SHA256SUMS.txt file to write after checksum processing")
     args = parser.parse_args()
     entries = sorted(args.directory.iterdir())
     packages = []
@@ -22,6 +23,7 @@ def main():
     if not packages:
         raise RuntimeError("no release packages were produced")
     expected_names = set()
+    lines = []
     for package in packages:
         digest = hashlib.sha256()
         with package.open("rb") as stream:
@@ -38,11 +40,16 @@ def main():
                 raise RuntimeError(f"checksum mismatch: {package.name}")
         else:
             sidecar.write_text(expected, encoding="ascii")
+        lines.append(expected)
         print(expected, end="")
     if args.verify:
         unexpected = [entry.name for entry in entries if entry.name not in expected_names]
         if unexpected:
             raise RuntimeError(f"unexpected unverified files in package directory: {', '.join(unexpected)}")
+    if args.write_sums:
+        if args.write_sums.is_symlink():
+            raise RuntimeError(f"refusing to write checksum summary through symlink: {args.write_sums}")
+        args.write_sums.write_text("".join(lines), encoding="ascii")
 
 
 if __name__ == "__main__":

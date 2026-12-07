@@ -6,13 +6,30 @@ on:
     tags: ['v[0-9]*']
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: 'Release tag to build and publish (e.g. v0.1.0)'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark the GitHub Release as a prerelease'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Leave the GitHub Release as a draft instead of publishing'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: packages-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: packages-${{ github.workflow }}-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: ${{ inputs.release_tag == '' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   build:
@@ -22,7 +39,7 @@ jobs:
       matrix:
         include:
           - {name: Windows-x64, os: windows-2022}
-          - {name: macOS-arm64, os: macos-14}
+          - {name: macOS-arm64, os: macos-15}
           - {name: macOS-x64, os: macos-15-intel}
           - {name: Linux-x64, os: ubuntu-22.04}
           - {name: Linux-arm64, os: ubuntu-22.04-arm}
@@ -33,6 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.release_tag || '' }}
           persist-credentials: false
       - name: Linux development and packaging dependencies
         if: runner.os == 'Linux'
@@ -55,12 +73,20 @@ jobs:
           & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install detours:x64-windows-static rapidjson:x64-windows-static
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Configure
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           options=(-DCMAKE_BUILD_TYPE=Release)
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            version="${GITHUB_REF_NAME#v}"
-            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Release tags must be vMAJOR.MINOR.PATCH'; exit 2; }
-            options+=("-DKISEKI_VERSION=$version")
+          effective_tag="$INPUT_RELEASE_TAG"
+          if [[ -z "$effective_tag" && "$GITHUB_REF_TYPE" == tag ]]; then
+            effective_tag="$GITHUB_REF_NAME"
+          fi
+          if [[ -n "$effective_tag" ]]; then
+            if [[ ! "$effective_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Release tags must be vMAJOR.MINOR.PATCH (optional -prerelease): $effective_tag" >&2
+              exit 2
+            fi
+            options+=("-DKISEKI_VERSION=${BASH_REMATCH[1]}")
           fi
           if [[ "$RUNNER_OS" == Windows ]]; then
             options+=(-A x64 "-DKISEKI_IBINPUTSIMULATOR_SOURCE=$GITHUB_WORKSPACE/dependencies/IbInputSimulator" "-DKISEKI_VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT")
@@ -103,7 +129,7 @@ jobs:
             packages/_CPack_Packages/**/CPack*.log
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-22.04
     permissions:
@@ -111,6 +137,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.release_tag || '' }}
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
@@ -120,17 +147,58 @@ jobs:
       - name: Publish complete release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          KEEP_DRAFT: ${{ inputs.draft }}
         run: |
-          python3 scripts/package_checksums.py packages --verify
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 2
+          fi
+          is_prerelease="false"
+          if [[ "$INPUT_PRERELEASE" == "true" || "$RELEASE_TAG" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          python3 scripts/package_checksums.py packages --verify --write-sums packages/SHA256SUMS.txt
+
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          cp docs/release-notes.md "$notes_file"
+          {
+            printf '\n## SHA-256 Checksums\n\n```text\n'
+            cat packages/SHA256SUMS.txt
+            printf '```\n'
+          } >> "$notes_file"
+
+          if generated="$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$RELEASE_TAG" --jq .body 2>/dev/null)" && [[ -n "$generated" ]]; then
+            {
+              printf '\n## Changelog\n\n%s\n' "$generated"
+            } >> "$notes_file"
+          fi
+
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             is_draft="$(gh release view "$RELEASE_TAG" --json isDraft -q .isDraft)"
             if [[ "$is_draft" != "true" ]]; then
               echo "Refusing to overwrite an already-published release: $RELEASE_TAG" >&2
               exit 2
             fi
+            edit_args=(--title "Kiseki Input $RELEASE_TAG" --notes-file "$notes_file")
+            if [[ "$is_prerelease" == "true" ]]; then
+              edit_args+=(--prerelease)
+            else
+              edit_args+=(--prerelease=false)
+            fi
+            gh release edit "$RELEASE_TAG" "${edit_args[@]}"
           else
-            gh release create "$RELEASE_TAG" --verify-tag --title "Kiseki Input $RELEASE_TAG" --notes-file docs/release-notes.md --draft
+            create_args=(--verify-tag --title "Kiseki Input $RELEASE_TAG" --notes-file "$notes_file" --draft)
+            if [[ "$is_prerelease" == "true" ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${create_args[@]}"
           fi
+
           gh release upload "$RELEASE_TAG" packages/* --clobber
-          gh release edit "$RELEASE_TAG" --draft=false
+          if [[ "$KEEP_DRAFT" != "true" ]]; then
+            gh release edit "$RELEASE_TAG" --draft=false
+          fi
