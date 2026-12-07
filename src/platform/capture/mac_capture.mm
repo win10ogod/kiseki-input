@@ -6,9 +6,12 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,7 +38,8 @@ std::string ns_error_string(NSError* error) {
         return {};
     }
     NSString* text = [error localizedDescription];
-    return text == nil ? "ScreenCaptureKit failed" : std::string{[text UTF8String]};
+    const char* utf8 = text != nil ? [text UTF8String] : nullptr;
+    return utf8 == nullptr ? "ScreenCaptureKit failed" : std::string{utf8};
 }
 
 CaptureResult write_cg_image_bmp(CGImageRef image, const std::filesystem::path& output_path) {
@@ -110,31 +114,54 @@ struct ImageResult {
 };
 
 ImageResult capture_filter(SCContentFilter* filter, SCStreamConfiguration* configuration) {
+    struct SharedCaptureState {
+        std::mutex mutex;
+        CGImageRef image = nullptr;
+        std::string error;
+        bool timed_out = false;
+    };
+    auto shared = std::make_shared<SharedCaptureState>();
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-    __block CGImageRef image = nullptr;
-    __block NSError* captured_error = nil;
 
     [SCScreenshotManager captureImageWithFilter:filter
                                   configuration:configuration
                               completionHandler:^(CGImageRef blockImage, NSError* blockError) {
-                                  if (blockImage != nullptr) {
-                                      image = CGImageRetain(blockImage);
+                                  {
+                                      std::lock_guard<std::mutex> lock(shared->mutex);
+                                      if (!shared->timed_out) {
+                                          if (blockError != nil) {
+                                              shared->error = ns_error_string(blockError);
+                                          } else if (blockImage != nullptr) {
+                                              shared->image = CGImageRetain(blockImage);
+                                          }
+                                      }
                                   }
-                                  captured_error = blockError;
                                   dispatch_semaphore_signal(semaphore);
                               }];
 
     const long wait_result = dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC));
+    std::lock_guard<std::mutex> lock(shared->mutex);
     if (wait_result != 0) {
+        shared->timed_out = true;
+        if (shared->image != nullptr) {
+            CGImageRelease(shared->image);
+            shared->image = nullptr;
+        }
         return ImageResult{nullptr, "ScreenCaptureKit screenshot request timed out"};
     }
-    if (captured_error != nil) {
-        return ImageResult{nullptr, ns_error_string(captured_error)};
+    if (!shared->error.empty()) {
+        if (shared->image != nullptr) {
+            CGImageRelease(shared->image);
+            shared->image = nullptr;
+        }
+        return ImageResult{nullptr, shared->error};
     }
-    if (image == nullptr) {
+    if (shared->image == nullptr) {
         return ImageResult{nullptr, "ScreenCaptureKit returned no image"};
     }
-    return ImageResult{image, ""};
+    CGImageRef owned = shared->image;
+    shared->image = nullptr;
+    return ImageResult{owned, ""};
 }
 
 CGRect union_display_rect(SCShareableContent* content) {
@@ -273,7 +300,9 @@ CaptureResult capture_window_bmp_screencapturekit(std::uint32_t window_id, const
         // Shadows are excluded. The image covers the full window including its
         // title bar; use this screen transform instead of assuming client origin.
         const CGRect rect = window.frame;
-        if (result.ok)
+        if (result.ok && rect.size.width > 0.0 && rect.size.height > 0.0 &&
+            std::isfinite(rect.origin.x) && std::isfinite(rect.origin.y) &&
+            std::isfinite(rect.size.width) && std::isfinite(rect.size.height))
             result.coordinates = CaptureCoordinates{.space = "macos-global-points",
                                                     .origin_x = rect.origin.x,
                                                     .origin_y = rect.origin.y,

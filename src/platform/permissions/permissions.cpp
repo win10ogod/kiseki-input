@@ -7,6 +7,12 @@
 #ifdef __APPLE__
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
 #endif
 
 namespace kiseki::platform::permissions {
@@ -32,14 +38,32 @@ OperationResult fail(std::string error) {
 }
 
 #ifdef __APPLE__
-void open_settings_url(const char* url) {
-    std::string command = "open '";
-    command += url;
-    command += "' >/dev/null 2>&1";
-    static_cast<void>(std::system(command.c_str()));
+bool open_settings_url(const char* url) {
+    char* const argv[] = {
+        const_cast<char*>("/usr/bin/open"),
+        const_cast<char*>(url),
+        nullptr,
+    };
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return false;
+    }
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    pid_t pid = 0;
+    const int launched = posix_spawn(&pid, "/usr/bin/open", &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (launched != 0) {
+        return false;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-std::string permission_message(const char* name, bool granted, bool prompt, bool open_settings) {
+std::string permission_message(const char* name, bool granted, bool prompt, bool open_settings, bool opened) {
     std::string message = "macOS ";
     message += name;
     message += " permission: ";
@@ -48,7 +72,7 @@ std::string permission_message(const char* name, bool granted, bool prompt, bool
         message += "; prompt requested";
     }
     if (!granted && open_settings) {
-        message += "; System Settings opened";
+        message += opened ? "; System Settings opened" : "; failed to open System Settings";
     }
     if (!granted) {
         message += "; rerun from the same GUI app/terminal after approving";
@@ -65,10 +89,11 @@ OperationResult request_macos_screen_recording(bool prompt, bool open_settings) 
     if (!granted && prompt) {
         granted = CGRequestScreenCaptureAccess();
     }
+    bool opened = false;
     if (!granted && open_settings) {
-        open_settings_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+        opened = open_settings_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
     }
-    return ok(permission_message("Screen Recording", granted, prompt, open_settings));
+    return ok(permission_message("Screen Recording", granted, prompt, open_settings, opened));
 #else
     (void)prompt;
     (void)open_settings;
@@ -94,10 +119,11 @@ OperationResult request_macos_accessibility(bool prompt, bool open_settings) {
             CFRelease(options);
         }
     }
+    bool opened = false;
     if (!granted && open_settings) {
-        open_settings_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+        opened = open_settings_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
     }
-    return ok(permission_message("Accessibility", granted, prompt, open_settings));
+    return ok(permission_message("Accessibility", granted, prompt, open_settings, opened));
 #else
     (void)prompt;
     (void)open_settings;

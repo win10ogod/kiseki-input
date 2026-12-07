@@ -1,17 +1,24 @@
 #include "platform/session/cua_runtime.hpp"
 #include "platform/session/cua_process.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <stdexcept>
 #include <thread>
 
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
 #else
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -25,15 +32,68 @@ std::string environment(const char* name) {
     return detail::environment_text(name);
 }
 
+#ifndef _WIN32
+std::string home_directory() {
+    if (const auto home = environment("HOME"); !home.empty() && home.front() == '/') {
+        return home;
+    }
+    struct passwd pwd {};
+    struct passwd* result = nullptr;
+    long buf_size = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if (buf_size <= 0 || buf_size > 16384) buf_size = 4096;
+    std::string buffer(static_cast<std::size_t>(buf_size), '\0');
+    if (getpwuid_r(getuid(), &pwd, buffer.data(), buffer.size(), &result) == 0 &&
+        result != nullptr && result->pw_dir != nullptr && result->pw_dir[0] == '/') {
+        return result->pw_dir;
+    }
+    return {};
+}
+#endif
+
 std::filesystem::path state_directory() {
     if (const auto path = environment("KISEKI_CUA_STATE_DIR"); !path.empty()) return std::filesystem::u8path(path);
 #ifdef _WIN32
-    return std::filesystem::u8path(environment("LOCALAPPDATA")) / "Kiseki" / "cua";
+    const auto local = environment("LOCALAPPDATA");
+    if (local.empty()) throw std::runtime_error("LOCALAPPDATA is not set; set KISEKI_CUA_STATE_DIR explicitly");
+    return std::filesystem::u8path(local) / "Kiseki" / "cua";
 #elif defined(__APPLE__)
-    return std::filesystem::u8path(environment("HOME")) / "Library" / "Application Support" / "Kiseki" / "cua";
+    const auto home = home_directory();
+    if (home.empty()) throw std::runtime_error("HOME is not set; set KISEKI_CUA_STATE_DIR explicitly");
+    return std::filesystem::u8path(home) / "Library" / "Application Support" / "Kiseki" / "cua";
 #else
     const auto xdg = environment("XDG_STATE_HOME");
-    return (xdg.empty() ? std::filesystem::u8path(environment("HOME")) / ".local" / "state" : std::filesystem::u8path(xdg)) / "kiseki" / "cua";
+    if (!xdg.empty() && xdg.front() == '/') {
+        return std::filesystem::u8path(xdg) / "kiseki" / "cua";
+    }
+    const auto home = home_directory();
+    if (home.empty()) throw std::runtime_error("HOME is not set; set KISEKI_CUA_STATE_DIR explicitly");
+    return std::filesystem::u8path(home) / ".local" / "state" / "kiseki" / "cua";
+#endif
+}
+
+void ensure_private_directory(const std::filesystem::path& directory) {
+    std::error_code ec;
+    const bool existed = std::filesystem::exists(directory, ec);
+    ec.clear();
+    std::filesystem::create_directories(directory, ec);
+    if (ec) {
+        throw std::runtime_error("cannot create CUA state directory: " + ec.message());
+    }
+#ifndef _WIN32
+    if (!existed) {
+        std::filesystem::permissions(
+            directory,
+            std::filesystem::perms::owner_all,
+            std::filesystem::perm_options::replace,
+            ec);
+    }
+    struct stat st {};
+    if (lstat(directory.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        throw std::runtime_error("CUA state path is not a directory");
+    }
+    if (st.st_uid != geteuid()) {
+        throw std::runtime_error("CUA state directory is not owned by the current user");
+    }
 #endif
 }
 
@@ -45,29 +105,40 @@ struct SetupLock {
 #else
     int handle = -1;
 #endif
+    SetupLock(const SetupLock&) = delete;
+    SetupLock& operator=(const SetupLock&) = delete;
+    SetupLock(SetupLock&&) = delete;
+    SetupLock& operator=(SetupLock&&) = delete;
+
     explicit SetupLock(const std::filesystem::path& path) {
-        std::filesystem::create_directories(path.parent_path());
+        ensure_private_directory(path.parent_path());
 #ifdef _WIN32
         handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         OVERLAPPED overlapped{};
         if (handle == INVALID_HANDLE_VALUE || !LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
             if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
             throw std::runtime_error("cannot acquire CUA setup lock");
         }
 #else
-        handle = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (handle < 0 || flock(handle, LOCK_EX) != 0) {
-            if (handle >= 0) close(handle);
+        handle = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (handle < 0) {
+            throw std::runtime_error("cannot open CUA setup lock");
+        }
+        while (flock(handle, LOCK_EX) != 0) {
+            if (errno == EINTR) continue;
+            close(handle);
+            handle = -1;
             throw std::runtime_error("cannot acquire CUA setup lock");
         }
 #endif
     }
     ~SetupLock() {
 #ifdef _WIN32
-        CloseHandle(handle);
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
 #else
-        close(handle);
+        if (handle >= 0) close(handle);
 #endif
     }
 };
@@ -91,17 +162,46 @@ std::vector<std::string> daemon_arguments(const std::string& command) {
     return arguments;
 }
 
+#ifdef _WIN32
+std::string system_powershell_path() {
+    wchar_t system_dir[MAX_PATH]{};
+    const UINT len = GetSystemDirectoryW(system_dir, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        throw std::runtime_error("cannot resolve Windows System32 directory for PowerShell");
+    }
+    const auto full = std::filesystem::path(std::wstring(system_dir, len)) /
+                      L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+    return path_text(full);
+}
+#endif
+
 detail::ProcessResult install_driver() {
 #ifdef _WIN32
-    // Fixed script only: no caller text is interpolated into PowerShell.
-    // Installation itself is per-user; daemon startup is handled below.
-    return run_process({"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-        "$ErrorActionPreference='Stop'; $p=Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString()+'.ps1'); "
-        "try { Invoke-WebRequest -UseBasicParsing 'https://cua.ai/driver/install.ps1' -OutFile $p; & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $p -NoAutoStart; "
-        "if ($LASTEXITCODE) { exit $LASTEXITCODE } } finally { Remove-Item -LiteralPath $p -ErrorAction SilentlyContinue }"});
+    // Fixed script only: resolve System32 PowerShell explicitly to avoid CWD hijacking,
+    // enforce TLS 1.2+ and HTTPS-only destination before executing the downloaded installer.
+    const std::string powershell = system_powershell_path();
+    const std::string script =
+        "$ErrorActionPreference='Stop'; "
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; "
+        "$p=Join-Path ([IO.Path]::GetTempPath()) ('kiseki-cua-install-' + [Guid]::NewGuid().ToString() + '.ps1'); "
+        "try { "
+        "  $r=Invoke-WebRequest -UseBasicParsing -Uri 'https://cua.ai/driver/install.ps1'; "
+        "  if ($r.BaseResponse -and $r.BaseResponse.ResponseUri -and $r.BaseResponse.ResponseUri.Scheme -ne 'https') { throw 'CUA installer redirect left HTTPS' } "
+        "  if ([string]::IsNullOrWhiteSpace($r.Content)) { throw 'Downloaded CUA installer script is empty' } "
+        "  [IO.File]::WriteAllText($p, $r.Content, [Text.UTF8Encoding]::new($false)); "
+        "  & '" + powershell + "' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $p -NoAutoStart; "
+        "  if ($LASTEXITCODE) { exit $LASTEXITCODE } "
+        "} finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }";
+    return run_process({powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script});
 #else
-    // pipefail makes a failed download fail installation rather than run an empty script.
-    return run_process({"/bin/bash", "-o", "pipefail", "-c", "curl -fsSL https://cua.ai/driver/install.sh | /bin/bash"});
+    // Download over HTTPS-only redirects into a private 0700 temp file before executing
+    // (never pipe an incomplete network stream directly into bash, and avoid CWD PATH lookup).
+    return run_process({"/bin/bash", "-euo", "pipefail", "-c",
+        "PATH='/usr/local/bin:/usr/bin:/bin'; "
+        "tmp=\"$(mktemp -d)\"; trap 'rm -rf \"$tmp\"' EXIT; chmod 700 \"$tmp\"; "
+        "curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL 'https://cua.ai/driver/install.sh' -o \"$tmp/install.sh\"; "
+        "test -s \"$tmp/install.sh\"; "
+        "/bin/bash \"$tmp/install.sh\""});
 #endif
 }
 
@@ -129,9 +229,26 @@ std::string string_field(const json& object, const char* key) {
 }
 
 unsigned long long daemon_pid(const std::string& status) {
-    const auto position = status.find("pid:");
-    if (position == std::string::npos) return 0;
-    try { return std::stoull(status.substr(position + 4)); } catch (...) { return 0; }
+    const auto parsed = json::parse(status, nullptr, false);
+    if (parsed.is_object() && parsed.contains("pid") && parsed["pid"].is_number_unsigned()) {
+        return parsed["pid"].get<unsigned long long>();
+    }
+    std::size_t search_from = 0;
+    while (search_from < status.size()) {
+        const auto position = status.find("pid:", search_from);
+        if (position == std::string::npos) return 0;
+        const bool boundary_ok = (position == 0) ||
+            (!std::isalnum(static_cast<unsigned char>(status[position - 1])) && status[position - 1] != '_');
+        if (boundary_ok) {
+            std::size_t digits = position + 4;
+            while (digits < status.size() && std::isspace(static_cast<unsigned char>(status[digits]))) ++digits;
+            if (digits < status.size() && std::isdigit(static_cast<unsigned char>(status[digits]))) {
+                try { return std::stoull(status.substr(digits)); } catch (...) { return 0; }
+            }
+        }
+        search_from = position + 4;
+    }
+    return 0;
 }
 
 json check_update(const std::filesystem::path& binary, bool force) {
@@ -149,16 +266,52 @@ json check_update(const std::filesystem::path& binary, bool force) {
 }
 
 void write_state(const std::filesystem::path& path, const json& value) {
-    const auto temporary = path.parent_path() / "update-state.tmp";
-    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-    stream << value.dump(2);
-    stream.close();
-    if (!stream) throw std::runtime_error("cannot save CUA update state");
+    std::error_code ec;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
+        throw std::runtime_error("refusing to overwrite symlink CUA state file");
+    }
+    const std::string serialized = value.dump(2) + "\n";
 #ifdef _WIN32
-    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        throw std::runtime_error("cannot replace CUA update state");
+    const auto temporary = path.parent_path() / (path.filename().string() + ".tmp");
+    HANDLE handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot create CUA state temp file");
+    DWORD written = 0;
+    const bool write_ok = WriteFile(handle, serialized.data(), static_cast<DWORD>(serialized.size()), &written, nullptr) != FALSE &&
+                          written == serialized.size() && FlushFileBuffers(handle) != FALSE;
+    CloseHandle(handle);
+    if (!write_ok) {
+        std::filesystem::remove(temporary, ec);
+        throw std::runtime_error("cannot save CUA daemon state");
+    }
+    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(temporary, ec);
+        throw std::runtime_error("cannot replace CUA daemon state");
+    }
 #else
-    std::filesystem::rename(temporary, path);
+    auto tmpl = (path.parent_path() / (path.filename().string() + ".XXXXXX")).string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    const int fd = mkstemp(buf.data());
+    if (fd < 0) throw std::runtime_error("cannot create CUA state temp file");
+    const std::filesystem::path temporary{buf.data()};
+    fchmod(fd, 0600);
+    std::size_t written_total = 0;
+    bool write_ok = true;
+    while (written_total < serialized.size()) {
+        const ssize_t n = write(fd, serialized.data() + written_total, serialized.size() - written_total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            write_ok = false;
+            break;
+        }
+        written_total += static_cast<std::size_t>(n);
+    }
+    if (write_ok && fsync(fd) != 0) write_ok = false;
+    if (close(fd) != 0) write_ok = false;
+    if (!write_ok || rename(temporary.c_str(), path.c_str()) != 0) {
+        std::filesystem::remove(temporary, ec);
+        throw std::runtime_error("cannot save CUA daemon state");
+    }
 #endif
 }
 
@@ -236,10 +389,11 @@ OperationResult cua_setup(bool update, int startup_wait_ms) {
             } catch (const std::exception& error) { report["warnings"].push_back(error.what()); }
         } else report["update"] = {{"skipped", exception.empty() ? "automatic updates disabled for this workflow" : exception}};
 
+        const bool custom_socket = !environment("KISEKI_CUA_SOCKET").empty();
         auto status = driver(binary, daemon_arguments("status"));
         const auto saved = read_state(directory / "daemon.json");
         const auto pid = daemon_pid(status.output);
-        const bool owned = pid != 0 && saved.contains("pid") && saved["pid"] == pid && string_field(saved, "binary") == path_text(binary);
+        const bool owned = !custom_socket && pid != 0 && saved.contains("pid") && saved["pid"] == pid && string_field(saved, "binary") == path_text(binary);
         const bool changed = owned && string_field(saved, "version") != report.value("version", "");
         if (status.code == 0 && changed) {
             const auto stopped = driver(binary, daemon_arguments("stop"));
@@ -247,15 +401,19 @@ OperationResult cua_setup(bool update, int startup_wait_ms) {
             status.code = 1;
         }
         if (status.code != 0) {
-            if (!environment("KISEKI_CUA_SOCKET").empty()) throw std::runtime_error("configured CUA daemon endpoint is unavailable: " + status.error + status.output);
+            if (custom_socket) throw std::runtime_error("configured CUA daemon endpoint is unavailable: " + status.error + status.output);
             auto args = daemon_arguments("serve");
             detail::ProcessResult started;
+            bool launched_via_app = false;
 #ifdef __APPLE__
             std::error_code resolve_error;
             const auto resolved = std::filesystem::canonical(binary, resolve_error);
-            if (!resolve_error && resolved.parent_path().filename() == "MacOS" && resolved.parent_path().parent_path().filename() == "Contents") {
+            if (!resolve_error && resolved.parent_path().filename() == "MacOS" &&
+                resolved.parent_path().parent_path().filename() == "Contents" &&
+                resolved.parent_path().parent_path().parent_path().extension() == ".app") {
                 args.insert(args.begin(), {"/usr/bin/open", "-n", "-g", "-a", path_text(resolved.parent_path().parent_path().parent_path()), "--args"});
                 started = run_process(args);
+                launched_via_app = true;
             } else {
                 args.insert(args.begin(), path_text(binary));
                 started = detail::start_process(args, directory / "daemon.log");
@@ -271,7 +429,12 @@ OperationResult cua_setup(bool update, int startup_wait_ms) {
                 if (status.code == 0) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             } while (std::chrono::steady_clock::now() < deadline);
-            if (status.code != 0) throw std::runtime_error("CUA startup is not ready yet. Check macOS permission prompts or " + path_text(directory / "daemon.log.stderr") + "; background cua status can recheck without installing/restarting. " + status.error + status.output);
+            if (status.code != 0) {
+                const std::string log_hint = launched_via_app
+                    ? "macOS permission prompts or Console logs for CuaDriver.app"
+                    : path_text(directory / "daemon.log.stderr");
+                throw std::runtime_error("CUA startup is not ready yet. Check " + log_hint + "; background cua status can recheck without installing/restarting. " + status.error + status.output);
+            }
             write_state(directory / "daemon.json", {{"binary", path_text(binary)}, {"version", report["version"]}, {"pid", daemon_pid(status.output)}});
             report["started"] = true;
         } else report["started"] = false;

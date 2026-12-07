@@ -16,6 +16,8 @@ def main():
     executable = prefix / "bin" / ("kiseki.exe" if sys.platform == "win32" else "kiseki")
     share = prefix / "share/kiseki"
     required = [executable, share / "install.html", share / "docs/install.md",
+                share / "README.md", share / "README.zh-TW.md", share / "SECURITY.md",
+                share / "tools/teach_transcribe.py",
                 share / "skills/kiseki-project/SKILL.md", share / "skills/kiseki-teach-recording/SKILL.md",
                 share / "licenses/CLI11.txt", share / "licenses/nlohmann-json.txt", share / "licenses/cpp-httplib.txt"]
     for path in required:

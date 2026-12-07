@@ -10,6 +10,9 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <oleauto.h>
 #include <uiautomation.h>
@@ -36,8 +39,13 @@ UiObservationResult fail(std::string error) {
     };
 }
 
+constexpr int kMaxAllowedObserveDepth = 64;
+constexpr int kMaxAllowedObserveElements = 4096;
+
 UiObservationResult from_window_tree(
     const kiseki::platform::target::TargetQuery& query,
+    int max_depth,
+    int max_elements,
     std::string fallback_reason = {}) {
     const auto inspected = kiseki::platform::target::inspect_window(query);
     if (!inspected.ok) {
@@ -54,7 +62,18 @@ UiObservationResult from_window_tree(
         .fallback_reason = std::move(fallback_reason),
     };
 
+    if (max_depth == 0) {
+        if (!inspected.children.empty()) {
+            result.truncated = true;
+        }
+        return result;
+    }
+
     for (const auto& child : inspected.children) {
+        if (static_cast<int>(result.elements.size()) >= max_elements) {
+            result.truncated = true;
+            break;
+        }
         result.elements.push_back(UiElement{
             .kind = "child-window",
             .id = child.id,
@@ -549,7 +568,9 @@ UiElement describe_ax_element(
     }
 
     const auto bounds = ax_bounds(element);
-    if (bounds) {
+    if (bounds &&
+        std::isfinite(bounds->origin.x) && std::isfinite(bounds->origin.y) &&
+        std::isfinite(bounds->size.width) && std::isfinite(bounds->size.height)) {
         output.has_bounds = true;
         output.x = static_cast<int>(std::lround(bounds->origin.x));
         output.y = static_cast<int>(std::lround(bounds->origin.y));
@@ -661,6 +682,10 @@ UiObservationResult observe_macos_ax(const UiObservationOptions& options) {
         return fail("macOS Accessibility permission is required for observe ui provider 'ax'; grant the terminal/Codex host Accessibility permission and rerun");
     }
 
+    if (resolved.window.pid == 0) {
+        return fail("resolved target window has no valid owning PID for macOS AX observation");
+    }
+
     CFPtr<AXUIElementRef> app{AXUIElementCreateApplication(static_cast<pid_t>(resolved.window.pid))};
     if (!app) {
         return fail("AXUIElementCreateApplication failed for target pid " + std::to_string(resolved.window.pid));
@@ -711,34 +736,38 @@ UiObservationResult observe_ui(const UiObservationOptions& options) {
         return fail("observe ui --max-elements must be at least 1");
     }
 
+    UiObservationOptions bounded = options;
+    bounded.max_depth = std::min(options.max_depth, kMaxAllowedObserveDepth);
+    bounded.max_elements = std::min(options.max_elements, kMaxAllowedObserveElements);
+
     if (provider == "window-tree" || provider == "platform-window-tree") {
-        return from_window_tree(options.target);
+        return from_window_tree(bounded.target, bounded.max_depth, bounded.max_elements);
     }
 
 #ifdef _WIN32
     if (provider == "uia" || provider == "windows-uia") {
-        return observe_windows_uia(options);
+        return observe_windows_uia(bounded);
     }
     if (provider == "auto") {
-        auto uia = observe_windows_uia(options);
+        auto uia = observe_windows_uia(bounded);
         if (uia.ok) {
             return uia;
         }
-        return from_window_tree(options.target, uia.error);
+        return from_window_tree(bounded.target, bounded.max_depth, bounded.max_elements, uia.error);
     }
 #elif defined(__APPLE__)
     if (provider == "ax" || provider == "macos-ax") {
-        return observe_macos_ax(options);
+        return observe_macos_ax(bounded);
     }
     if (provider == "uia" || provider == "windows-uia") {
         return fail("observe ui provider 'uia' is only available on Windows builds");
     }
     if (provider == "auto") {
-        auto ax = observe_macos_ax(options);
+        auto ax = observe_macos_ax(bounded);
         if (ax.ok) {
             return ax;
         }
-        return from_window_tree(options.target, ax.error);
+        return from_window_tree(bounded.target, bounded.max_depth, bounded.max_elements, ax.error);
     }
 #else
     if (provider == "uia" || provider == "windows-uia") {
@@ -748,7 +777,7 @@ UiObservationResult observe_ui(const UiObservationOptions& options) {
         return fail("observe ui provider 'ax' is only available on macOS builds");
     }
     if (provider == "auto") {
-        return from_window_tree(options.target);
+        return from_window_tree(bounded.target, bounded.max_depth, bounded.max_elements);
     }
 #endif
 

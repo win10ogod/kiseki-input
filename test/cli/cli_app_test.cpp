@@ -384,7 +384,34 @@ TEST_CASE("config-ui launches configured local web server") {
     REQUIRE(err.str().empty());
 }
 
-TEST_CASE("config-ui command line options override configured host and port") {
+TEST_CASE("config-ui rejects non-loopback host unless allow-non-loopback is passed") {
+    std::ostringstream out;
+    std::ostringstream err;
+    const TempConfigDirectory temp;
+    const auto path = temp.file("config.json");
+    bool launched = false;
+
+    kiseki::cli::Dependencies dependencies;
+    dependencies.launch_config_ui = [&](const kiseki::cli::WebUiLaunchOptions&,
+                                        const std::filesystem::path&,
+                                        kiseki::cli::Io) {
+        launched = true;
+        return 0;
+    };
+
+    const int code = kiseki::cli::run(
+        {"config-ui", "--host", "0.0.0.0", "--port", "9001"},
+        path,
+        kiseki::cli::Io{out, err},
+        dependencies);
+
+    REQUIRE(code == 2);
+    REQUIRE_FALSE(launched);
+    REQUIRE(out.str().empty());
+    REQUIRE(err.str().find("--allow-non-loopback") != std::string::npos);
+}
+
+TEST_CASE("config-ui command line options override configured host and port when explicitly allowed") {
     std::ostringstream out;
     std::ostringstream err;
     const TempConfigDirectory temp;
@@ -396,17 +423,42 @@ TEST_CASE("config-ui command line options override configured host and port") {
                                         kiseki::cli::Io) {
         REQUIRE(options.host == "0.0.0.0");
         REQUIRE(options.port == 9001);
+        REQUIRE(options.allow_non_loopback);
         return 0;
     };
 
     const int code = kiseki::cli::run(
-        {"config-ui", "--host", "0.0.0.0", "--port", "9001"},
+        {"config-ui", "--host", "0.0.0.0", "--port", "9001", "--allow-non-loopback"},
         path,
         kiseki::cli::Io{out, err},
         dependencies);
 
     REQUIRE(code == 0);
     REQUIRE(out.str().empty());
+    REQUIRE(err.str().empty());
+}
+
+TEST_CASE("input text accepts literal -h value without tripping help flag") {
+    std::ostringstream out;
+    std::ostringstream err;
+    const TempConfigDirectory temp;
+    const auto path = temp.file("config.json");
+    std::string typed;
+
+    kiseki::cli::Dependencies dependencies;
+    dependencies.input_text = [&](const kiseki::cli::InputTextOptions& options, kiseki::cli::Io) {
+        typed = options.text;
+        return 0;
+    };
+
+    const int code = kiseki::cli::run(
+        {"input", "text", "--text", "-h"},
+        path,
+        kiseki::cli::Io{out, err},
+        dependencies);
+
+    REQUIRE(code == 0);
+    REQUIRE(typed == "-h");
     REQUIRE(err.str().empty());
 }
 

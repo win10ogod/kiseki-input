@@ -3,17 +3,24 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <queue>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <ApplicationServices/ApplicationServices.h>
@@ -97,7 +104,7 @@ bool title_matches(const std::string& title, const std::string& needle) {
 }
 
 std::optional<unsigned long long> parse_window_id(const std::string& id) {
-    if (id.empty()) {
+    if (id.empty() || id[0] == '-' || id[0] == '+' || std::isspace(static_cast<unsigned char>(id[0]))) {
         return std::nullopt;
     }
     try {
@@ -106,6 +113,11 @@ std::optional<unsigned long long> parse_window_id(const std::string& id) {
         if (consumed != id.size()) {
             return std::nullopt;
         }
+#ifdef _WIN32
+        if (value > static_cast<unsigned long long>(std::numeric_limits<std::uintptr_t>::max())) {
+            return std::nullopt;
+        }
+#endif
         return value;
     } catch (...) {
         return std::nullopt;
@@ -404,15 +416,24 @@ std::optional<TargetWindow> describe_cg_window(CFDictionaryRef dictionary) {
         title = owner;
     }
 
+    auto safe_round_int = [](double value) -> int {
+        if (!std::isfinite(value)) return 0;
+        const double clamped = std::clamp(
+            value,
+            static_cast<double>(std::numeric_limits<int>::min()),
+            static_cast<double>(std::numeric_limits<int>::max()));
+        return static_cast<int>(std::llround(clamped));
+    };
+
     const auto pid = cf_number_to_i64(dictionary, kCGWindowOwnerPID).value_or(0);
     return TargetWindow{
         .id = cg_window_id(static_cast<CGWindowID>(*window_number)),
         .title = title,
         .pid = pid > 0 && pid <= static_cast<long long>(std::numeric_limits<std::uint32_t>::max()) ? static_cast<std::uint32_t>(pid) : 0U,
-        .x = static_cast<int>(std::llround(bounds.origin.x)),
-        .y = static_cast<int>(std::llround(bounds.origin.y)),
-        .width = static_cast<int>(std::llround(bounds.size.width)),
-        .height = static_cast<int>(std::llround(bounds.size.height)),
+        .x = safe_round_int(bounds.origin.x),
+        .y = safe_round_int(bounds.origin.y),
+        .width = safe_round_int(bounds.size.width),
+        .height = safe_round_int(bounds.size.height),
     };
 }
 
@@ -452,9 +473,85 @@ std::vector<TargetWindow> enumerate_windows(const TargetQuery& filter) {
 #else
 #ifdef KISEKI_HAS_X11
 
+std::mutex& target_x11_error_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+int ignore_target_x11_error(Display*, XErrorEvent*) {
+    return 0;
+}
+
+class ScopedX11ErrorGuard {
+public:
+    ScopedX11ErrorGuard() : lock_{target_x11_error_mutex()}, previous_{XSetErrorHandler(ignore_target_x11_error)} {}
+    ~ScopedX11ErrorGuard() { XSetErrorHandler(previous_); }
+    ScopedX11ErrorGuard(const ScopedX11ErrorGuard&) = delete;
+    ScopedX11ErrorGuard& operator=(const ScopedX11ErrorGuard&) = delete;
+
+private:
+    std::unique_lock<std::mutex> lock_;
+    int (*previous_)(Display*, XErrorEvent*) = nullptr;
+};
+
+// Replace invalid UTF-8 byte sequences with U+FFFD and strip NUL bytes so
+// untrusted X11 window metadata cannot crash strict UTF-8 JSON serializers.
+std::string sanitize_utf8(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    constexpr std::string_view kReplacement = "\xEF\xBF\xBD";
+    std::size_t i = 0;
+    while (i < input.size()) {
+        const auto b0 = static_cast<unsigned char>(input[i]);
+        if (b0 == 0x00) {
+            ++i;
+            continue;
+        }
+        if (b0 < 0x80) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2 && b0 <= 0xDF && i + 1 < input.size()) {
+            const auto b1 = static_cast<unsigned char>(input[i + 1]);
+            if ((b1 & 0xC0) == 0x80) {
+                out.append(input.substr(i, 2));
+                i += 2;
+                continue;
+            }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF && i + 2 < input.size()) {
+            const auto b1 = static_cast<unsigned char>(input[i + 1]);
+            const auto b2 = static_cast<unsigned char>(input[i + 2]);
+            const bool valid = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) &&
+                               !(b0 == 0xE0 && b1 < 0xA0) &&
+                               !(b0 == 0xED && b1 >= 0xA0);
+            if (valid) {
+                out.append(input.substr(i, 3));
+                i += 3;
+                continue;
+            }
+        } else if (b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < input.size()) {
+            const auto b1 = static_cast<unsigned char>(input[i + 1]);
+            const auto b2 = static_cast<unsigned char>(input[i + 2]);
+            const auto b3 = static_cast<unsigned char>(input[i + 3]);
+            const bool valid = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) && ((b3 & 0xC0) == 0x80) &&
+                               !(b0 == 0xF0 && b1 < 0x90) &&
+                               !(b0 == 0xF4 && b1 >= 0x90);
+            if (valid) {
+                out.append(input.substr(i, 4));
+                i += 4;
+                continue;
+            }
+        }
+        out.append(kReplacement);
+        ++i;
+    }
+    return out;
+}
+
 std::optional<unsigned long> parse_x11_window_id(const std::string& id) {
     const auto value = parse_window_id(id);
-    if (!value) {
+    if (!value || *value > static_cast<unsigned long long>(std::numeric_limits<std::uint32_t>::max())) {
         return std::nullopt;
     }
     return static_cast<unsigned long>(*value);
@@ -471,7 +568,9 @@ std::string get_window_title(Display* display, Window window) {
         unsigned long bytes_after = 0;
         unsigned char* data = nullptr;
         if (XGetWindowProperty(display, window, net_wm_name, 0, 1024, False, utf8, &actual_type, &actual_format, &items, &bytes_after, &data) == Success && data != nullptr) {
-            title.assign(reinterpret_cast<char*>(data), static_cast<std::size_t>(items));
+            if (actual_format == 8 && items > 0) {
+                title = sanitize_utf8(std::string_view(reinterpret_cast<const char*>(data), static_cast<std::size_t>(items)));
+            }
             XFree(data);
         }
     }
@@ -479,7 +578,7 @@ std::string get_window_title(Display* display, Window window) {
     if (title.empty()) {
         char* name = nullptr;
         if (XFetchName(display, window, &name) != 0 && name != nullptr) {
-            title = name;
+            title = sanitize_utf8(name);
             XFree(name);
         }
     }
@@ -520,13 +619,20 @@ std::string get_window_class(Display* display, Window window) {
     unsigned char* data = nullptr;
     std::string result;
     if (XGetWindowProperty(display, window, wm_class, 0, 1024, False, XA_STRING, &actual_type, &actual_format, &items, &bytes_after, &data) == Success && data != nullptr) {
-        const char* text = reinterpret_cast<const char*>(data);
-        const char* end = text + items;
-        while (text < end && *text != '\0') {
-            ++text;
-        }
-        if (text + 1 < end) {
-            result.assign(text + 1, end);
+        if (actual_format == 8 && items > 0) {
+            const char* text = reinterpret_cast<const char*>(data);
+            const char* end = text + items;
+            while (text < end && *text != '\0') {
+                ++text;
+            }
+            if (text + 1 < end) {
+                const char* cls_start = text + 1;
+                const char* cls_end = cls_start;
+                while (cls_end < end && *cls_end != '\0') {
+                    ++cls_end;
+                }
+                result = sanitize_utf8(std::string_view(cls_start, static_cast<std::size_t>(cls_end - cls_start)));
+            }
         }
         XFree(data);
     }
@@ -592,31 +698,47 @@ std::optional<TargetWindow> describe_window(Display* display, Window window) {
     };
 }
 
-void collect_windows(Display* display, Window root, std::vector<Window>& windows) {
-    Window parent = None;
-    Window* children = nullptr;
-    unsigned int child_count = 0;
-    if (XQueryTree(display, root, &root, &parent, &children, &child_count) == 0) {
-        return;
-    }
+// Iterative bounded BFS prevents stack overflow and unbounded X11 round-trips
+// on deeply nested or maliciously wide X11 window trees.
+void collect_windows(Display* display, Window root, std::vector<std::pair<Window, Window>>& windows) {
+    constexpr std::size_t kMaxWindows = 4096;
+    constexpr int kMaxDepth = 32;
+    std::queue<std::pair<Window, int>> pending;
+    pending.emplace(root, 0);
 
-    for (unsigned int index = 0; index < child_count; ++index) {
-        windows.push_back(children[index]);
-        collect_windows(display, children[index], windows);
-    }
-
-    if (children != nullptr) {
-        XFree(children);
+    while (!pending.empty() && windows.size() < kMaxWindows) {
+        const auto [current, depth] = pending.front();
+        pending.pop();
+        if (depth >= kMaxDepth) {
+            continue;
+        }
+        Window queried_root = None;
+        Window parent = None;
+        Window* children = nullptr;
+        unsigned int child_count = 0;
+        if (XQueryTree(display, current, &queried_root, &parent, &children, &child_count) == 0) {
+            continue;
+        }
+        for (unsigned int index = 0; index < child_count && windows.size() < kMaxWindows; ++index) {
+            windows.emplace_back(children[index], current);
+            if (depth + 1 < kMaxDepth) {
+                pending.emplace(children[index], depth + 1);
+            }
+        }
+        if (children != nullptr) {
+            XFree(children);
+        }
     }
 }
 
 std::vector<TargetChildWindow> enumerate_child_windows(Display* display, Window parent) {
-    std::vector<Window> windows;
+    ScopedX11ErrorGuard guard;
+    std::vector<std::pair<Window, Window>> windows;
     collect_windows(display, parent, windows);
 
     std::vector<TargetChildWindow> children;
-    for (const Window window : windows) {
-        const auto child = describe_child_window(display, window, parent);
+    for (const auto [window, immediate_parent] : windows) {
+        const auto child = describe_child_window(display, window, immediate_parent);
         if (child) {
             children.push_back(*child);
         }
@@ -625,6 +747,7 @@ std::vector<TargetChildWindow> enumerate_child_windows(Display* display, Window 
 }
 
 std::vector<TargetWindow> enumerate_windows(Display* display, const TargetQuery& filter) {
+    ScopedX11ErrorGuard guard;
     std::vector<TargetWindow> matches;
     if (!filter.window_id.empty()) {
         const auto window_id = parse_x11_window_id(filter.window_id);
@@ -638,9 +761,9 @@ std::vector<TargetWindow> enumerate_windows(Display* display, const TargetQuery&
         return matches;
     }
 
-    std::vector<Window> windows;
+    std::vector<std::pair<Window, Window>> windows;
     collect_windows(display, DefaultRootWindow(display), windows);
-    for (const Window window : windows) {
+    for (const auto [window, _] : windows) {
         const auto description = describe_window(display, window);
         if (description && query_matches(filter, *description)) {
             matches.push_back(*description);

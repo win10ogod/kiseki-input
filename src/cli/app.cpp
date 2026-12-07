@@ -22,6 +22,7 @@
 #include "core/capabilities/capabilities_model.hpp"
 #include "core/config/config_model.hpp"
 #include "core/config/config_store.hpp"
+#include "core/config/config_validation.hpp"
 #include "core/version.hpp"
 #include "platform/capture/screenshot.hpp"
 #include "platform/input/input.hpp"
@@ -277,7 +278,9 @@ int print_target_list_result(const kiseki::platform::target::ListResult& result,
     for (const auto& window : result.windows) {
         targets.push_back(target_window_to_json(window));
     }
-    io.out << nlohmann::json{{"targets", std::move(targets)}}.dump(2) << '\n';
+    io.out << nlohmann::json{{"targets", std::move(targets)}}.dump(
+                  2, ' ', false, nlohmann::json::error_handler_t::replace)
+           << '\n';
     return 0;
 }
 
@@ -292,9 +295,11 @@ int print_target_inspect_result(const kiseki::platform::target::InspectResult& r
         children.push_back(target_child_window_to_json(child));
     }
     io.out << nlohmann::json{
-        {"target", target_window_to_json(result.window)},
-        {"children", std::move(children)},
-    }.dump(2) << '\n';
+                  {"target", target_window_to_json(result.window)},
+                  {"children", std::move(children)},
+              }
+                  .dump(2, ' ', false, nlohmann::json::error_handler_t::replace)
+           << '\n';
     return 0;
 }
 
@@ -338,28 +343,48 @@ int print_observe_ui_result(const kiseki::platform::observe::UiObservationResult
     }
 
     nlohmann::json output{
-        {"source", "platform-window-tree"},
+        {"source", result.source.empty() ? "platform-window-tree" : result.source},
         {"visual", result.visual},
         {"coordinateSpace", result.coordinate_space},
         {"truncated", result.truncated},
         {"target", target_window_to_json(result.target)},
         {"elements", std::move(elements)},
     };
-    output["source"] = result.source;
     if (!result.fallback_reason.empty()) {
         output["fallbackReason"] = result.fallback_reason;
     }
-    io.out << output.dump(2) << '\n';
+    io.out << output.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
     return 0;
 }
 
+std::string path_to_utf8(const std::filesystem::path& path) {
+    const auto u8 = path.u8string();
+    return std::string(u8.begin(), u8.end());
+}
+
 std::string read_text_file(const std::filesystem::path& path) {
+    constexpr std::uintmax_t kMaxTextFileBytes = 16ULL * 1024ULL * 1024ULL;
+    std::error_code ec;
+    const auto status = std::filesystem::status(path, ec);
+    if (ec || status.type() == std::filesystem::file_type::not_found) {
+        throw std::runtime_error{"failed to open text file: " + path_to_utf8(path)};
+    }
+    if (!std::filesystem::is_regular_file(status)) {
+        throw std::runtime_error{"failed to open text file (not a regular file): " + path_to_utf8(path)};
+    }
+    const auto file_size = std::filesystem::file_size(path, ec);
+    if (ec || file_size > kMaxTextFileBytes) {
+        throw std::runtime_error{"text file exceeds maximum supported size: " + path_to_utf8(path)};
+    }
     std::ifstream file{path, std::ios::binary};
     if (!file) {
-        throw std::runtime_error{"failed to open text file: " + path.string()};
+        throw std::runtime_error{"failed to open text file: " + path_to_utf8(path)};
     }
     std::ostringstream stream;
     stream << file.rdbuf();
+    if (file.bad()) {
+        throw std::runtime_error{"failed to read text file: " + path_to_utf8(path)};
+    }
     return stream.str();
 }
 
@@ -430,9 +455,26 @@ std::size_t first_command_index(const std::vector<std::string>& args) {
 }
 
 bool has_help_flag(const std::vector<std::string>& args) {
+    // Only treat -h / --help as help flags when not passed as a value to a preceding
+    // value-taking option and not appearing after '--'.
+    bool expect_value = false;
     for (const auto& arg : args) {
+        if (arg == "--") {
+            return false;
+        }
+        if (expect_value) {
+            expect_value = false;
+            continue;
+        }
         if (arg == "--help" || arg == "-h") {
             return true;
+        }
+        if (arg == "--text" || arg == "--command" || arg == "--arg" || arg == "--name" ||
+            arg == "--title" || arg == "--target-title" || arg == "--query" || arg == "--json" ||
+            arg == "--key" || arg == "--keys" || arg == "--file" || arg == "-f" ||
+            arg == "--output" || arg == "-o" || arg == "--config" || arg == "--display" ||
+            arg == "--bundle-id" || arg == "--launch-path" || arg == "--url") {
+            expect_value = true;
         }
     }
     return false;
@@ -517,9 +559,18 @@ std::string removed_background_command_message(const std::vector<std::string>& a
 }
 
 std::vector<kiseki::platform::input::MousePoint> read_mouse_points_file(const std::filesystem::path& path) {
-    std::ifstream file{path};
+    constexpr std::uintmax_t kMaxPointsFileBytes = 16ULL * 1024ULL * 1024ULL;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        throw std::runtime_error{"mouse path file does not exist or is not a regular file: " + path_to_utf8(path)};
+    }
+    const auto file_size = std::filesystem::file_size(path, ec);
+    if (ec || file_size > kMaxPointsFileBytes) {
+        throw std::runtime_error{"mouse path file exceeds maximum supported size: " + path_to_utf8(path)};
+    }
+    std::ifstream file{path, std::ios::binary};
     if (!file) {
-        throw std::runtime_error{"failed to open mouse path file: " + path.string()};
+        throw std::runtime_error{"failed to open mouse path file: " + path_to_utf8(path)};
     }
 
     std::vector<kiseki::platform::input::MousePoint> points;
@@ -527,14 +578,16 @@ std::vector<kiseki::platform::input::MousePoint> read_mouse_points_file(const st
     int line_number = 0;
     while (std::getline(file, line)) {
         ++line_number;
-        if (line.empty() || line[0] == '#') {
+        const auto first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') {
             continue;
         }
-        std::istringstream stream{line};
+        const auto last = line.find_last_not_of(" \t\r\n");
+        std::istringstream stream{line.substr(first, last - first + 1)};
         int x = 0;
         int y = 0;
         if (!(stream >> x >> y)) {
-            throw std::runtime_error{"invalid mouse path line " + std::to_string(line_number) + ": " + line};
+            throw std::runtime_error{"invalid mouse path syntax at line " + std::to_string(line_number)};
         }
         std::int64_t time_ms = -1;
         stream >> std::ws;
@@ -1067,10 +1120,15 @@ Dependencies default_dependencies() {
     return Dependencies{
         .launch_config_ui =
             [](const WebUiLaunchOptions &options, const std::filesystem::path &config_path, Io io) {
-                io.out << "Serving configuration UI at " << kiseki::webui::build_listen_url(options.host, options.port)
-                       << '\n';
-                kiseki::webui::WebServer server{config_path};
-                return server.listen(options.host, options.port);
+                kiseki::webui::WebServer server{config_path, kiseki::platform::runtime_capabilities};
+                return server.listen(
+                    options.host,
+                    options.port,
+                    options.allow_non_loopback,
+                    [&io](const std::string& url) {
+                        io.out << "Serving configuration UI at " << url << '\n';
+                        io.out.flush();
+                    });
             },
         .list_targets =
             [](const TargetListOptions &options, Io io) {
@@ -1925,7 +1983,7 @@ int run(
         .audio_file = {},
         .output_path = {},
         .model_path = "vendor/models/Systran/faster-whisper-large-v3",
-        .script_path = "tools/teach_transcribe.py",
+        .script_path = {},
         .model_id = "Systran/faster-whisper-large-v3",
         .language = "",
         .device = "auto",
@@ -1941,7 +1999,7 @@ int run(
     CLI::App* config = app.add_subcommand("config", "Configuration commands");
     config->require_subcommand(1);
     config->add_subcommand("path", "Print active config path")->callback([&]() {
-        io.out << active_config_path().string() << '\n';
+        io.out << path_to_utf8(active_config_path()) << '\n';
     });
     config->add_subcommand("show", "Print active config as JSON")->callback([&]() {
         exit_code = show_config(active_config_path(), io);
@@ -1951,8 +2009,12 @@ int run(
     });
 
     auto* config_ui = app.add_subcommand("config-ui", "Launch local configuration WebUI");
-    config_ui->add_option("--host", webui_options.host, "Listen host");
-    config_ui->add_option("--port", webui_options.port, "Listen port");
+    config_ui->add_option("--host", webui_options.host, "Listen host (loopback only unless --allow-non-loopback is set)");
+    auto* webui_port_opt = config_ui->add_option("--port", webui_options.port, "Listen port");
+    config_ui->add_flag(
+        "--allow-non-loopback",
+        webui_options.allow_non_loopback,
+        "Explicitly allow binding config-ui to a non-loopback network interface");
     config_ui->callback([&]() {
         const auto store = make_store();
         const auto loaded = store.load_or_default();
@@ -1965,8 +2027,19 @@ int run(
         if (webui_options.host.empty()) {
             webui_options.host = loaded.config.webui.host;
         }
+        if (webui_port_opt->count() > 0 && webui_options.port == 0) {
+            io.err << "config-ui --port must be between 1 and 65535\n";
+            exit_code = 2;
+            return;
+        }
         if (webui_options.port == 0) {
             webui_options.port = loaded.config.webui.port;
+        }
+        if (!webui_options.allow_non_loopback && !kiseki::core::config::is_loopback_host(webui_options.host)) {
+            io.err << "refusing to bind config-ui to non-loopback host '" << webui_options.host
+                   << "' without explicit --allow-non-loopback\n";
+            exit_code = 2;
+            return;
         }
 
         if (!dependencies.launch_config_ui) {
@@ -2052,7 +2125,7 @@ int run(
         if (burst_options.output_directory.empty()) {
             burst_options.output_directory = loaded.config.screenshot.default_output_directory.empty()
                                                  ? std::filesystem::path{"."}
-                                                 : std::filesystem::path{loaded.config.screenshot.default_output_directory};
+                                                 : std::filesystem::u8path(loaded.config.screenshot.default_output_directory);
         }
         if (burst_options.frames == 0) {
             burst_options.frames = loaded.config.screenshot.burst_frames;
@@ -2113,7 +2186,7 @@ int run(
         if (window_burst_options.output_directory.empty()) {
             window_burst_options.output_directory = loaded.config.screenshot.default_output_directory.empty()
                                                        ? std::filesystem::path{"."}
-                                                       : std::filesystem::path{loaded.config.screenshot.default_output_directory};
+                                                       : std::filesystem::u8path(loaded.config.screenshot.default_output_directory);
         }
         if (window_burst_options.frames == 0) {
             window_burst_options.frames = loaded.config.screenshot.burst_frames;
@@ -3172,7 +3245,7 @@ int run(
     app.add_subcommand("doctor", "Print diagnostics")->callback([&]() {
         io.out << "Kiseki Input doctor\n";
         io.out << "Version: " << kiseki::core::version() << '\n';
-        io.out << "Config path: " << active_config_path().string() << '\n';
+        io.out << "Config path: " << path_to_utf8(active_config_path()) << '\n';
 
         const auto result = make_store().load_or_default();
         if (result.ok) {

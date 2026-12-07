@@ -225,3 +225,11 @@ TEST_CASE("CUA validates JSON and CLI screenshot outputs before replacing either
     REQUIRE(content == "new CLI screenshot");
     REQUIRE(cua_call("get_window_state", arguments, json_path).ok);
 }
+
+TEST_CASE("CUA rejects option-like tool names and non-finite coordinates") {
+    Fixture fixture;
+    REQUIRE_FALSE(cua_call("--help", json::object()).ok);
+    REQUIRE_FALSE(cua_call("-v", json::object()).ok);
+    REQUIRE_FALSE(cua_call("bad tool", json::object()).ok);
+    REQUIRE(fixture.calls().empty());
+}

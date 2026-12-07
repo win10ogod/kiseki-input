@@ -20,6 +20,7 @@ struct ValidationResult {
     bool has_issue(std::string_view path) const;
 };
 
+bool is_loopback_host(std::string_view host);
 ValidationResult validate_config(const AppConfig& config);
 
 }

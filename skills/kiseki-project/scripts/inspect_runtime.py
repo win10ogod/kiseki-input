@@ -22,12 +22,24 @@ def inspect(repo=None, executable=None, probe=False):
     windows = host in {"wsl", "windows"}
     installed_prefix = next((directory for directory in Path(__file__).resolve().parents
                              if (directory / "share/kiseki/skills").is_dir()), None)
-    repo = repo.resolve() if repo else (discover_repo(Path.cwd()) or
-        (discover_repo(Path(__file__).resolve().parent) if installed_prefix is None else None))
+    # Never auto-discover an untrusted checkout from the caller's working
+    # directory: only inspect an explicit --repo, an installed package prefix,
+    # the repository containing this script itself, or PATH.
+    if repo is not None:
+        repo = repo.resolve()
+    elif installed_prefix is None:
+        repo = discover_repo(Path(__file__).resolve().parent)
     names = ["build/Debug/kiseki.exe", "build/Release/kiseki.exe", "build/kiseki.exe"] if windows else ["build/kiseki"]
-    candidates = [repo / name for name in names] if repo else []
-    if installed_prefix:
-        candidates.insert(0, installed_prefix / "bin" / ("kiseki.exe" if windows else "kiseki"))
+    candidates = []
+    installed_bins = []
+    if installed_prefix is not None:
+        if host == "wsl":
+            installed_bins = [installed_prefix / "bin" / "kiseki.exe", installed_prefix / "bin" / "kiseki"]
+        else:
+            installed_bins = [installed_prefix / "bin" / ("kiseki.exe" if windows else "kiseki")]
+    candidates.extend(installed_bins)
+    if repo is not None:
+        candidates.extend(repo / name for name in names)
     on_path = shutil.which("kiseki.exe" if windows else "kiseki")
     if on_path:
         candidates.append(Path(on_path))
@@ -52,13 +64,15 @@ def inspect(repo=None, executable=None, probe=False):
     if probe:
         for name, arguments in (("version", ["--version"]), ("modes", ["modes", "--json"]), ("capabilities", ["capabilities"])):
             try:
-                completed = subprocess.run([str(selected), *arguments], cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                completed = subprocess.run([str(selected), *arguments], cwd=repo, capture_output=True, text=True,
+                                           encoding="utf-8", errors="replace", timeout=15)
                 check = {"exitCode": completed.returncode, "stderr": completed.stderr.strip(), "stdout": completed.stdout.strip()}
                 result["checks"][name] = check
                 if completed.returncode:
                     result["errors"].append(f"{name} exited {completed.returncode}")
-                check["result"] = completed.stdout.strip() if name == "version" else json.loads(completed.stdout)
-            except (OSError, ValueError) as error:
+                else:
+                    check["result"] = completed.stdout.strip() if name == "version" else json.loads(completed.stdout)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                 result["errors"].append(f"{name}: {error}")
         result["ok"] = not result["errors"]
     return result

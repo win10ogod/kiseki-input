@@ -12,11 +12,11 @@
 namespace kiseki::platform::input {
 
 struct MouseOptions {
-    int dx;
-    int dy;
-    int x;
-    int y;
-    bool absolute;
+    int dx = 0;
+    int dy = 0;
+    int x = 0;
+    int y = 0;
+    bool absolute = false;
     std::string backend;
     std::string click;
     int click_count = 1;
@@ -28,8 +28,8 @@ struct MouseOptions {
 };
 
 struct MousePoint {
-    int x;
-    int y;
+    int x = 0;
+    int y = 0;
     std::int64_t time_ms = -1; // Optional monotonic offset from the first drag point.
 };
 
@@ -44,8 +44,8 @@ struct BackgroundMouseBinding {
 
 struct BackgroundMouseOptions {
     kiseki::platform::target::TargetQuery target;
-    int x;
-    int y;
+    int x = 0;
+    int y = 0;
     std::string click;
     std::string held_buttons;
     std::string receiver_window_id;

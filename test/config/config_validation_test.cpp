@@ -141,3 +141,34 @@ TEST_CASE("empty heartbeat message is rejected when notifications are enabled") 
     REQUIRE_FALSE(result.valid());
     REQUIRE(result.has_issue("heartbeat.message"));
 }
+
+TEST_CASE("non-loopback webui host is rejected by saved config validation") {
+    for (const std::string host : {"0.0.0.0", "::", "192.168.1.10", "example.com"}) {
+        auto config = default_config();
+        config.webui.host = host;
+
+        const auto result = validate_config(config);
+        REQUIRE_FALSE(result.valid());
+        REQUIRE(result.has_issue("webui.host"));
+    }
+
+    for (const std::string host : {"127.0.0.1", "localhost", "::1", "[::1]"}) {
+        auto config = default_config();
+        config.webui.host = host;
+
+        const auto result = validate_config(config);
+        REQUIRE(result.valid());
+    }
+}
+
+TEST_CASE("UNC screenshot directory and control characters are rejected") {
+    auto config = default_config();
+    config.screenshot.default_output_directory = R"(\\server\share\shots)";
+    config.heartbeat.message = "ok\nline";
+
+    const auto result = validate_config(config);
+
+    REQUIRE_FALSE(result.valid());
+    REQUIRE(result.has_issue("screenshot.defaultOutputDirectory"));
+    REQUIRE(result.has_issue("heartbeat.message"));
+}

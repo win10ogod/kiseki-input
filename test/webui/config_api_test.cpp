@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
+#include <fstream>
 #include <string_view>
 #include <vector>
 
@@ -64,4 +65,35 @@ TEST_CASE("config api exposes only configuration routes") {
                           "PUT /api/config",
                           "GET /api/capabilities",
                       });
+}
+
+TEST_CASE("config api rejects oversized payloads and deep json nesting") {
+    const auto path = temp_config_path("kiseki-webui-api-limits-test.json");
+    std::filesystem::remove(path);
+    ConfigApi api{path};
+
+    const std::string oversized(70 * 1024, ' ');
+    const auto oversized_response = api.put_config(oversized);
+    REQUIRE(oversized_response.status == 413);
+
+    const std::string deeply_nested = std::string(40, '[') + std::string(40, ']');
+    const auto nested_response = api.put_config(deeply_nested);
+    REQUIRE(nested_response.status == 400);
+}
+
+TEST_CASE("config api sanitizes internal filesystem paths from error responses") {
+    const auto blocker = temp_config_path("kiseki-webui-api-not-dir");
+    std::filesystem::remove(blocker);
+    {
+        std::ofstream stream{blocker};
+        stream << "not a dir";
+    }
+    const auto nested_path = blocker / "config.json";
+    ConfigApi api{nested_path};
+
+    const auto response = api.put_config(R"({"schemaVersion":1})");
+    std::filesystem::remove(blocker);
+
+    REQUIRE(response.status == 500);
+    REQUIRE(response.body.find(blocker.string()) == std::string::npos);
 }

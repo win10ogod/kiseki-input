@@ -34,7 +34,9 @@ Kiseki 是供 agent 使用的原生桌面操作 CLI。你不需要編譯 C++ 就
 & 'C:\Program Files\Kiseki Input\bin\kiseki.exe' --version
 ```
 
-ZIP 是免安裝版本。解壓整個資料夾，從 `bin\kiseki.exe` 執行；不要只搬走 EXE，旁邊有執行期 DLL。Windows x64 發行包也包含 IbInputSimulator DLL；使用特定裝置驅動的前提仍由該驅動決定，可用 `kiseki capabilities` 檢查實際可用性。
+ZIP 是免安裝版本。解壓整個資料夾，從 `bin\kiseki.exe` 執行；不要只搬走 EXE，旁邊有執行期 DLL。Windows x64 發行包也包含 `IbInputSimulator.dll`（Kiseki 僅從執行檔同目錄安全載入，不會從工作目錄或 PATH 載入）；使用特定裝置驅動的前提仍由該驅動決定，可用 `kiseki capabilities` 檢查實際可用性。
+
+完整的安全邊界、本機 WebUI 防護（預設僅監聽 loopback）與校驗說明請見隨附的 `share/kiseki/SECURITY.md`（或線上 [SECURITY.md](https://github.com/win10ogod/kiseki-input/blob/master/SECURITY.md)）。
 
 目前工作流程不內建私人程式碼簽署憑證。若 Windows 顯示「未知的發行者」，先核對官方 Release 與 SHA-256；確認後依 Windows 提供的個別檔案確認流程執行，不需要停用全域保護。
 

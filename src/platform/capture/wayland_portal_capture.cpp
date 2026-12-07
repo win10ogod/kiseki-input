@@ -1,17 +1,22 @@
 #include "platform/capture/wayland_portal_capture.hpp"
 
 #include <atomic>
-#include <cstdlib>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gio/gio.h>
 #include <glib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "platform/capture/bitmap_writer.hpp"
@@ -21,6 +26,8 @@ namespace kiseki::platform::capture {
 namespace {
 
 constexpr int kPortalTimeoutMs = 60000;
+constexpr std::uint64_t kMaxPortalFileBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr int kMaxPortalDimension = 16384;
 
 CaptureResult fail_capture(const std::filesystem::path& path, std::string error) {
     return CaptureResult{
@@ -54,18 +61,34 @@ std::string next_handle_token() {
     return token.str();
 }
 
+std::string expected_request_path(GDBusConnection* connection, const std::string& handle_token) {
+    const gchar* unique = g_dbus_connection_get_unique_name(connection);
+    if (unique == nullptr || unique[0] != ':') {
+        return {};
+    }
+    std::string sender(unique + 1);
+    for (char& c : sender) {
+        if (c == '.') c = '_';
+    }
+    return "/org/freedesktop/portal/desktop/request/" + sender + "/" + handle_token;
+}
+
 struct PortalResponse {
     GMainLoop* loop = nullptr;
     std::string request_path;
     std::string uri;
     guint32 response = 2;
     bool received = false;
+    bool timed_out = false;
 };
 
 gboolean quit_portal_loop(gpointer data) {
     auto* response = static_cast<PortalResponse*>(data);
-    if (response != nullptr && response->loop != nullptr) {
-        g_main_loop_quit(response->loop);
+    if (response != nullptr) {
+        response->timed_out = true;
+        if (response->loop != nullptr) {
+            g_main_loop_quit(response->loop);
+        }
     }
     return G_SOURCE_REMOVE;
 }
@@ -80,6 +103,9 @@ void on_portal_response(
     gpointer user_data) {
     auto* response = static_cast<PortalResponse*>(user_data);
     if (response == nullptr || object_path == nullptr || response->request_path != object_path) {
+        return;
+    }
+    if (parameters == nullptr || !g_variant_is_of_type(parameters, G_VARIANT_TYPE("(u@a{sv})"))) {
         return;
     }
 
@@ -130,14 +156,110 @@ bool portal_name_has_owner(GDBusConnection* connection) {
     return has_owner == TRUE;
 }
 
+GdkPixbuf* load_verified_portal_image(const char* filename, std::string& error_out) {
+    const int fd = open(filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        error_out = std::string("failed to open Wayland portal screenshot safely: ") + std::strerror(errno);
+        return nullptr;
+    }
+
+    struct stat st {};
+    if (fstat(fd, &st) != 0) {
+        error_out = std::string("failed to stat Wayland portal screenshot: ") + std::strerror(errno);
+        close(fd);
+        return nullptr;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        error_out = "Wayland portal screenshot path is not a regular file";
+        close(fd);
+        return nullptr;
+    }
+    if (st.st_uid != geteuid()) {
+        error_out = "Wayland portal screenshot file is not owned by the current user";
+        close(fd);
+        return nullptr;
+    }
+    if (st.st_size <= 0 || static_cast<std::uint64_t>(st.st_size) > kMaxPortalFileBytes) {
+        error_out = "Wayland portal screenshot file size is empty or exceeds safety limit";
+        close(fd);
+        return nullptr;
+    }
+
+    std::vector<unsigned char> data(static_cast<std::size_t>(st.st_size));
+    std::size_t total_read = 0;
+    while (total_read < data.size()) {
+        const ssize_t n = read(fd, data.data() + total_read, data.size() - total_read);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            error_out = std::string("failed to read Wayland portal screenshot: ") + std::strerror(errno);
+            close(fd);
+            return nullptr;
+        }
+        if (n == 0) break;
+        total_read += static_cast<std::size_t>(n);
+    }
+    close(fd);
+    if (total_read < 4) {
+        error_out = "Wayland portal screenshot file is truncated";
+        return nullptr;
+    }
+
+    // Restrict decoding to safe raster formats (PNG, JPEG, BMP) by magic bytes so
+    // non-raster GdkPixbuf loaders (e.g. SVG) are never invoked on portal paths.
+    const char* mime_type = nullptr;
+    if (total_read >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' &&
+        data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A) {
+        mime_type = "image/png";
+    } else if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
+        mime_type = "image/jpeg";
+    } else if (data[0] == 'B' && data[1] == 'M') {
+        mime_type = "image/bmp";
+    } else {
+        error_out = "Wayland portal screenshot is not a supported raster format (PNG/JPEG/BMP)";
+        return nullptr;
+    }
+
+    GError* glib_error = nullptr;
+    GdkPixbufLoader* loader = gdk_pixbuf_loader_new_with_mime_type(mime_type, &glib_error);
+    if (loader == nullptr) {
+        error_out = "failed to create image decoder: " + take_glib_error(glib_error);
+        return nullptr;
+    }
+
+    const gboolean wrote = gdk_pixbuf_loader_write(loader, data.data(), total_read, &glib_error);
+    GError* close_error = nullptr;
+    const gboolean closed = gdk_pixbuf_loader_close(loader, &close_error);
+    if (!wrote || !closed) {
+        error_out = "failed to decode Wayland portal screenshot image: " +
+                    take_glib_error(glib_error != nullptr ? glib_error : close_error);
+        if (glib_error != nullptr && close_error != nullptr) {
+            g_error_free(close_error);
+        }
+        g_object_unref(loader);
+        return nullptr;
+    }
+
+    GdkPixbuf* pixbuf = gdk_pixbuf_loader_get_pixbuf(loader);
+    if (pixbuf != nullptr) {
+        g_object_ref(pixbuf);
+    } else {
+        error_out = "Wayland portal screenshot decoder returned no image";
+    }
+    g_object_unref(loader);
+    return pixbuf;
+}
+
 CaptureResult write_pixbuf_as_bmp(const std::filesystem::path& output_path, GdkPixbuf* pixbuf) {
     const int width = gdk_pixbuf_get_width(pixbuf);
     const int height = gdk_pixbuf_get_height(pixbuf);
     const int channels = gdk_pixbuf_get_n_channels(pixbuf);
+    const int bits_per_sample = gdk_pixbuf_get_bits_per_sample(pixbuf);
     const int rowstride = gdk_pixbuf_get_rowstride(pixbuf);
     const guchar* source = gdk_pixbuf_get_pixels(pixbuf);
-    if (width <= 0 || height <= 0 || source == nullptr || channels < 3) {
-        return fail_capture(output_path, "Wayland portal screenshot returned an invalid image");
+    if (width <= 0 || height <= 0 || width > kMaxPortalDimension || height > kMaxPortalDimension ||
+        source == nullptr || channels < 3 || bits_per_sample != 8 ||
+        rowstride < 0 || static_cast<std::uint64_t>(rowstride) < static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(channels)) {
+        return fail_capture(output_path, "Wayland portal screenshot returned an invalid or unsupported image");
     }
 
     std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U);
@@ -149,7 +271,7 @@ CaptureResult write_pixbuf_as_bmp(const std::filesystem::path& output_path, GdkP
             pixels[offset + 0] = rgb[2];
             pixels[offset + 1] = rgb[1];
             pixels[offset + 2] = rgb[0];
-            pixels[offset + 3] = 0;
+            pixels[offset + 3] = 0xFF;
         }
     }
 
@@ -192,20 +314,25 @@ CaptureResult capture_desktop_bmp_wayland_portal(const std::filesystem::path& ou
         return fail_capture(output_path, "org.freedesktop.portal.Desktop is not available on the session bus");
     }
 
+    GMainContext* context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+
+    const std::string handle_token = next_handle_token();
     PortalResponse response;
+    response.request_path = expected_request_path(connection, handle_token);
+
     const guint subscription_id = g_dbus_connection_signal_subscribe(
         connection,
         "org.freedesktop.portal.Desktop",
         "org.freedesktop.portal.Request",
         "Response",
-        nullptr,
+        response.request_path.empty() ? nullptr : response.request_path.c_str(),
         nullptr,
         G_DBUS_SIGNAL_FLAGS_NONE,
         on_portal_response,
         &response,
         nullptr);
 
-    const std::string handle_token = next_handle_token();
     GVariantBuilder options;
     g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
     g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(handle_token.c_str()));
@@ -225,25 +352,36 @@ CaptureResult capture_desktop_bmp_wayland_portal(const std::filesystem::path& ou
         &error);
     if (result == nullptr) {
         g_dbus_connection_signal_unsubscribe(connection, subscription_id);
+        g_main_context_pop_thread_default(context);
+        g_main_context_unref(context);
         g_object_unref(connection);
         return fail_capture(output_path, "Wayland portal Screenshot call failed: " + take_glib_error(error));
     }
 
     const gchar* request_path = nullptr;
     g_variant_get(result, "(&o)", &request_path);
-    response.request_path = request_path != nullptr ? request_path : "";
+    if (request_path != nullptr && response.request_path.empty()) {
+        response.request_path = request_path;
+    }
     g_variant_unref(result);
 
-    response.loop = g_main_loop_new(nullptr, FALSE);
-    const guint timeout_id = g_timeout_add(kPortalTimeoutMs, quit_portal_loop, &response);
+    response.loop = g_main_loop_new(context, FALSE);
+    GSource* timeout_source = g_timeout_source_new(static_cast<guint>(kPortalTimeoutMs));
+    g_source_set_callback(timeout_source, quit_portal_loop, &response, nullptr);
+    g_source_attach(timeout_source, context);
     if (!response.received) {
         g_main_loop_run(response.loop);
     }
-    g_source_remove(timeout_id);
+    if (!response.timed_out) {
+        g_source_destroy(timeout_source);
+    }
+    g_source_unref(timeout_source);
     g_main_loop_unref(response.loop);
     response.loop = nullptr;
 
     g_dbus_connection_signal_unsubscribe(connection, subscription_id);
+    g_main_context_pop_thread_default(context);
+    g_main_context_unref(context);
     g_object_unref(connection);
 
     if (!response.received) {
@@ -262,11 +400,11 @@ CaptureResult capture_desktop_bmp_wayland_portal(const std::filesystem::path& ou
         return fail_capture(output_path, "Wayland portal Screenshot returned an invalid URI: " + take_glib_error(error));
     }
 
-    error = nullptr;
-    GdkPixbuf* pixbuf = gdk_pixbuf_new_from_file(filename, &error);
+    std::string decode_error;
+    GdkPixbuf* pixbuf = load_verified_portal_image(filename, decode_error);
     g_free(filename);
     if (pixbuf == nullptr) {
-        return fail_capture(output_path, "failed to decode Wayland portal screenshot image: " + take_glib_error(error));
+        return fail_capture(output_path, decode_error);
     }
 
     const auto capture = write_pixbuf_as_bmp(output_path, pixbuf);

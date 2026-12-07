@@ -1,10 +1,13 @@
 #include "platform/capture/screenshot.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -17,6 +20,9 @@
 #ifdef _WIN32
 #include "platform/capture/d3d11_capture.hpp"
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #elif defined(__APPLE__)
 #include "platform/capture/mac_capture.hpp"
@@ -57,6 +63,19 @@ CaptureResult fail_capture(const std::filesystem::path& path, std::string error)
     };
 }
 
+bool valid_burst_prefix(const std::string& prefix) {
+    if (prefix.empty() || prefix == "." || prefix == "..") {
+        return false;
+    }
+    for (char c : prefix) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte == 0x7f || c == '/' || c == '\\' || c == ':') {
+            return false;
+        }
+    }
+    return prefix.find("..") == std::string::npos;
+}
+
 std::filesystem::path frame_path(const BurstOptions& options, std::uint32_t index) {
     std::ostringstream name;
     name << options.prefix << '_' << std::setw(4) << std::setfill('0') << index << ".bmp";
@@ -64,11 +83,23 @@ std::filesystem::path frame_path(const BurstOptions& options, std::uint32_t inde
 }
 
 #ifdef _WIN32
+template <typename Fn>
+struct ScopeGuard {
+    Fn fn;
+    bool active = true;
+    ~ScopeGuard() {
+        if (active) fn();
+    }
+};
+
 std::optional<HWND> hwnd_from_id(const std::string& id) {
+    if (id.empty() || id[0] == '-' || id[0] == '+' || std::isspace(static_cast<unsigned char>(id[0]))) {
+        return std::nullopt;
+    }
     try {
         std::size_t consumed = 0;
         const auto value = std::stoull(id, &consumed, 0);
-        if (consumed != id.size()) {
+        if (consumed != id.size() || value > static_cast<unsigned long long>(std::numeric_limits<std::uintptr_t>::max())) {
             return std::nullopt;
         }
         return reinterpret_cast<HWND>(static_cast<std::uintptr_t>(value));
@@ -88,30 +119,44 @@ CaptureResult capture_hwnd_bmp(HWND hwnd, const std::filesystem::path& output_pa
     if (width <= 0 || height <= 0) {
         return fail_capture(output_path, "target window has empty dimensions");
     }
+    const std::uint64_t byte_count =
+        static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ULL;
+    if (byte_count > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) - 54ULL) {
+        return fail_capture(output_path, "target window dimensions exceed supported bitmap size");
+    }
 
     HDC window_dc = GetWindowDC(hwnd);
     if (window_dc == nullptr) {
         return fail_capture(output_path, "GetWindowDC failed");
     }
+    ScopeGuard release_window_dc{[hwnd, window_dc] { ReleaseDC(hwnd, window_dc); }};
 
     HDC memory_dc = CreateCompatibleDC(window_dc);
     if (memory_dc == nullptr) {
-        ReleaseDC(hwnd, window_dc);
         return fail_capture(output_path, "CreateCompatibleDC failed");
     }
+    ScopeGuard delete_memory_dc{[memory_dc] { DeleteDC(memory_dc); }};
 
     HBITMAP bitmap = CreateCompatibleBitmap(window_dc, width, height);
     if (bitmap == nullptr) {
-        DeleteDC(memory_dc);
-        ReleaseDC(hwnd, window_dc);
         return fail_capture(output_path, "CreateCompatibleBitmap failed");
     }
+    ScopeGuard delete_bitmap{[bitmap] { DeleteObject(bitmap); }};
 
     const HGDIOBJ old_bitmap = SelectObject(memory_dc, bitmap);
+    if (old_bitmap == nullptr || old_bitmap == HGDI_ERROR) {
+        return fail_capture(output_path, "SelectObject failed");
+    }
     const UINT render_full_content = 0x00000002;
     const BOOL printed = PrintWindow(hwnd, memory_dc, render_full_content);
+    // Win32 requires deselecting the HBITMAP from memory_dc before calling GetDIBits.
+    SelectObject(memory_dc, old_bitmap);
 
-    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U);
+    if (!printed) {
+        return fail_capture(output_path, "PrintWindow failed; target may not support OS window capture");
+    }
+
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(byte_count));
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = width;
@@ -120,16 +165,7 @@ CaptureResult capture_hwnd_bmp(HWND hwnd, const std::filesystem::path& output_pa
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
 
-    const int lines = printed ? GetDIBits(memory_dc, bitmap, 0, static_cast<UINT>(height), pixels.data(), &info, DIB_RGB_COLORS) : 0;
-
-    SelectObject(memory_dc, old_bitmap);
-    DeleteObject(bitmap);
-    DeleteDC(memory_dc);
-    ReleaseDC(hwnd, window_dc);
-
-    if (!printed) {
-        return fail_capture(output_path, "PrintWindow failed; target may not support OS window capture");
-    }
+    const int lines = GetDIBits(memory_dc, bitmap, 0, static_cast<UINT>(height), pixels.data(), &info, DIB_RGB_COLORS);
     if (lines != height) {
         return fail_capture(output_path, "GetDIBits failed");
     }
@@ -171,23 +207,46 @@ std::uint8_t component_from_mask(unsigned long pixel, unsigned long mask) {
     return static_cast<std::uint8_t>((value * 255UL) / max_value);
 }
 
+std::mutex& x11_capture_error_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 int last_x11_error_code = 0;
 
 int capture_x11_error(Display*, XErrorEvent* event) {
-    last_x11_error_code = event->error_code;
+    last_x11_error_code = event ? event->error_code : 1;
     return 0;
 }
 
+std::optional<Window> parse_x11_window_id(const std::string& id) {
+    if (id.empty() || id[0] == '-' || id[0] == '+' || std::isspace(static_cast<unsigned char>(id[0]))) {
+        return std::nullopt;
+    }
+    try {
+        std::size_t consumed = 0;
+        const unsigned long long value = std::stoull(id, &consumed, 0);
+        if (consumed != id.size() || value > std::numeric_limits<std::uint32_t>::max()) {
+            return std::nullopt;
+        }
+        return static_cast<Window>(value);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 bool x11_get_image_supported(Display* display, Window root) {
+    std::lock_guard<std::mutex> lock{x11_capture_error_mutex()};
     last_x11_error_code = 0;
     auto* old_handler = XSetErrorHandler(capture_x11_error);
     XImage* image = XGetImage(display, root, 0, 0, 1, 1, AllPlanes, ZPixmap);
     XSync(display, False);
+    const int err = last_x11_error_code;
     XSetErrorHandler(old_handler);
     if (image != nullptr) {
         XDestroyImage(image);
     }
-    return last_x11_error_code == 0 && image != nullptr;
+    return err == 0 && image != nullptr;
 }
 
 CaptureResult capture_desktop_bmp_x11(const std::filesystem::path& output_path) {
@@ -199,25 +258,35 @@ CaptureResult capture_desktop_bmp_x11(const std::filesystem::path& output_path) 
     const int screen = DefaultScreen(display);
     Window root = RootWindow(display, screen);
     XWindowAttributes attributes{};
-    if (XGetWindowAttributes(display, root, &attributes) == 0) {
+    if (XGetWindowAttributes(display, root, &attributes) == 0 ||
+        attributes.width <= 0 || attributes.height <= 0) {
         XCloseDisplay(display);
         return fail_capture(output_path, "XGetWindowAttributes failed");
     }
 
-    last_x11_error_code = 0;
-    auto* old_handler = XSetErrorHandler(capture_x11_error);
-    XImage* image = XGetImage(
-        display,
-        root,
-        0,
-        0,
-        static_cast<unsigned int>(attributes.width),
-        static_cast<unsigned int>(attributes.height),
-        AllPlanes,
-        ZPixmap);
-    XSync(display, False);
-    XSetErrorHandler(old_handler);
-    if (last_x11_error_code != 0 || image == nullptr) {
+    int err = 0;
+    XImage* image = nullptr;
+    {
+        std::lock_guard<std::mutex> lock{x11_capture_error_mutex()};
+        last_x11_error_code = 0;
+        auto* old_handler = XSetErrorHandler(capture_x11_error);
+        image = XGetImage(
+            display,
+            root,
+            0,
+            0,
+            static_cast<unsigned int>(attributes.width),
+            static_cast<unsigned int>(attributes.height),
+            AllPlanes,
+            ZPixmap);
+        XSync(display, False);
+        err = last_x11_error_code;
+        XSetErrorHandler(old_handler);
+    }
+    if (err != 0 || image == nullptr) {
+        if (image != nullptr) {
+            XDestroyImage(image);
+        }
         XCloseDisplay(display);
         return fail_capture(output_path, "XGetImage failed; this X11 session does not allow root screenshot capture");
     }
@@ -230,7 +299,7 @@ CaptureResult capture_desktop_bmp_x11(const std::filesystem::path& output_path) 
             pixels[offset + 0] = component_from_mask(pixel, image->blue_mask);
             pixels[offset + 1] = component_from_mask(pixel, image->green_mask);
             pixels[offset + 2] = component_from_mask(pixel, image->red_mask);
-            pixels[offset + 3] = 0;
+            pixels[offset + 3] = 0xFF;
         }
     }
 
@@ -357,27 +426,41 @@ CaptureResult capture_window_bmp(const kiseki::platform::target::TargetQuery& ta
         return fail_capture(output_path, "XOpenDisplay failed; DISPLAY is not available");
     }
 
-    const Window window = static_cast<Window>(std::stoull(resolved.window.id, nullptr, 0));
-    XWindowAttributes attributes{};
-    if (XGetWindowAttributes(display, window, &attributes) == 0) {
+    const auto parsed_window = parse_x11_window_id(resolved.window.id);
+    if (!parsed_window) {
         XCloseDisplay(display);
-        return fail_capture(output_path, "XGetWindowAttributes failed");
+        return fail_capture(output_path, "resolved target window id is invalid");
     }
+    const Window window = *parsed_window;
 
-    last_x11_error_code = 0;
-    auto* old_handler = XSetErrorHandler(capture_x11_error);
-    XImage* image = XGetImage(
-        display,
-        window,
-        0,
-        0,
-        static_cast<unsigned int>(attributes.width),
-        static_cast<unsigned int>(attributes.height),
-        AllPlanes,
-        ZPixmap);
-    XSync(display, False);
-    XSetErrorHandler(old_handler);
-    if (last_x11_error_code != 0 || image == nullptr) {
+    int err = 0;
+    XWindowAttributes attributes{};
+    XImage* image = nullptr;
+    {
+        std::lock_guard<std::mutex> lock{x11_capture_error_mutex()};
+        last_x11_error_code = 0;
+        auto* old_handler = XSetErrorHandler(capture_x11_error);
+        const Status attrs_ok = XGetWindowAttributes(display, window, &attributes);
+        XSync(display, False);
+        if (attrs_ok != 0 && last_x11_error_code == 0 && attributes.width > 0 && attributes.height > 0) {
+            image = XGetImage(
+                display,
+                window,
+                0,
+                0,
+                static_cast<unsigned int>(attributes.width),
+                static_cast<unsigned int>(attributes.height),
+                AllPlanes,
+                ZPixmap);
+            XSync(display, False);
+        }
+        err = last_x11_error_code;
+        XSetErrorHandler(old_handler);
+    }
+    if (err != 0 || image == nullptr || attributes.width <= 0 || attributes.height <= 0) {
+        if (image != nullptr) {
+            XDestroyImage(image);
+        }
         XCloseDisplay(display);
         return fail_capture(output_path, "XGetImage failed; target may not support OS window capture in this session");
     }
@@ -390,7 +473,7 @@ CaptureResult capture_window_bmp(const kiseki::platform::target::TargetQuery& ta
             pixels[offset + 0] = component_from_mask(pixel, image->blue_mask);
             pixels[offset + 1] = component_from_mask(pixel, image->green_mask);
             pixels[offset + 2] = component_from_mask(pixel, image->red_mask);
-            pixels[offset + 3] = 0;
+            pixels[offset + 3] = 0xFF;
         }
     }
 
@@ -410,6 +493,9 @@ CaptureResult capture_background_window_bmp(const kiseki::platform::target::Targ
 OperationResult capture_burst_bmp(const BurstOptions& options) {
     if (options.frames == 0 || options.fps == 0) {
         return fail_operation("burst frames and fps must be greater than zero");
+    }
+    if (!valid_burst_prefix(options.prefix)) {
+        return fail_operation("burst prefix must be a plain filename prefix without path separators or '..'");
     }
 
     const auto frame_interval = std::chrono::microseconds{1'000'000 / options.fps};
@@ -439,6 +525,9 @@ OperationResult capture_burst_bmp(const BurstOptions& options) {
 OperationResult capture_window_burst_bmp(const WindowBurstOptions& options) {
     if (options.frames == 0 || options.fps == 0) {
         return fail_operation("burst frames and fps must be greater than zero");
+    }
+    if (!valid_burst_prefix(options.prefix)) {
+        return fail_operation("burst prefix must be a plain filename prefix without path separators or '..'");
     }
 
     const BurstOptions frame_options{

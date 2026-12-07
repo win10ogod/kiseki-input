@@ -14,8 +14,10 @@ endif()
 
 install(DIRECTORY skills/ DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/skills COMPONENT Runtime
     PATTERN "__pycache__" EXCLUDE PATTERN "*.pyc" EXCLUDE)
-install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/docs COMPONENT Runtime)
-install(FILES README.md AGENTS.md DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki COMPONENT Runtime)
+install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/docs COMPONENT Runtime
+    PATTERN "superpowers" EXCLUDE PATTERN "install.html" EXCLUDE)
+install(FILES tools/teach_transcribe.py DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/tools COMPONENT Runtime)
+install(FILES README.md README.zh-TW.md SECURITY.md AGENTS.md DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki COMPONENT Runtime)
 install(FILES docs/install.html DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki COMPONENT Runtime)
 install(FILES "${cli11_SOURCE_DIR}/LICENSE" DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/licenses RENAME CLI11.txt COMPONENT Runtime)
 install(FILES "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT" DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/licenses RENAME nlohmann-json.txt COMPONENT Runtime)

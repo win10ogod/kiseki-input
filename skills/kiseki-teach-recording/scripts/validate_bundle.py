@@ -17,10 +17,21 @@ def load_json(path):
 
 
 def bundle_path(bundle, value):
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or "\x00" in value:
         raise ValueError(f"invalid bundle file path: {value!r}")
-    path = (bundle / value).resolve()
-    if Path(value).is_absolute() or PureWindowsPath(value).is_absolute() or not path.is_relative_to(bundle.resolve()):
+    if value.startswith(("/", "\\")) or Path(value).is_absolute() or PureWindowsPath(value).is_absolute():
+        raise ValueError(f"bundle file path escapes the bundle: {value}")
+    bundle_root = bundle.resolve()
+    relative = Path(value.replace("\\", "/"))
+    if any(part in ("..", "") for part in relative.parts):
+        raise ValueError(f"bundle file path escapes the bundle: {value}")
+    current = bundle_root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"bundle file path must not traverse a symlink: {value}")
+    path = current.resolve()
+    if not path.is_relative_to(bundle_root):
         raise ValueError(f"bundle file path escapes the bundle: {value}")
     return path
 
@@ -50,8 +61,8 @@ def require(condition, message, errors):
 def _validate_bundle(bundle):
     errors = []
     warnings = []
-    manifest_path = bundle / "manifest.json"
-    require(manifest_path.exists(), "manifest.json is missing", errors)
+    manifest_path = bundle_path(bundle, "manifest.json")
+    require(manifest_path.is_file(), "manifest.json is missing", errors)
     if errors:
         return None, errors, warnings
 
@@ -146,7 +157,11 @@ def _validate_bundle(bundle):
             errors.append(f"timeline[{position}]: invalid or nonmonotonic timestamp")
         else:
             previous = timestamp
-        field, source = ("frameIndex", fi) if item.get("kind") == "keyframe" else ("actionIndex", ai)
+        kind = item.get("kind")
+        if kind not in ("keyframe", "action"):
+            errors.append(f"timeline[{position}]: unsupported kind {kind!r}")
+            continue
+        field, source = ("frameIndex", fi) if kind == "keyframe" else ("actionIndex", ai)
         identifier = item.get(field)
         if type(identifier) is not int or identifier not in source:
             errors.append(f"timeline[{position}]: unknown {field}")
@@ -168,23 +183,44 @@ def _validate_bundle(bundle):
     require(isinstance(media, dict), "manifest.media must be an object", errors)
     if not isinstance(media, dict):
         media = {}
-    for label, name in [("instructionFile", manifest.get("instructionFile"))] + list(media.items()):
-        if name:
+    if "instructionFile" in manifest:
+        instruction_name = manifest.get("instructionFile")
+        require(isinstance(instruction_name, str) and bool(instruction_name), "instructionFile must be a non-empty string", errors)
+        if isinstance(instruction_name, str) and instruction_name:
+            require(bundle_path(bundle, instruction_name).is_file(), f"instructionFile: referenced file is missing: {instruction_name}", errors)
+    else:
+        default_instruction = bundle / "instruction.txt"
+        if default_instruction.exists() or default_instruction.is_symlink():
+            require(bundle_path(bundle, "instruction.txt").is_file(), "instruction.txt must be a regular file inside the bundle", errors)
+    for label, name in list(media.items()):
+        if name is not None and name != "":
             require(bundle_path(bundle, name).is_file(), f"{label}: referenced file is missing: {name}", errors)
     video_keyframes_path = media.get("videoKeyframes") if isinstance(media, dict) else None
     extracted_video_frames = 0
     if video_keyframes_path:
         index_path = bundle_path(bundle, video_keyframes_path)
-        require(index_path.exists(), f"video keyframe index is missing: {video_keyframes_path}", errors)
-        if index_path.exists():
+        require(index_path.is_file(), f"video keyframe index is missing: {video_keyframes_path}", errors)
+        if index_path.is_file():
             extraction = load_json(index_path)
             require(extraction.get("schemaVersion") == 1, "video keyframe index schemaVersion must be 1", errors)
             require(extraction.get("tool") == "ffmpeg", "video keyframe index tool must be ffmpeg", errors)
-            for frame in extraction.get("frames", []):
-                extracted_video_frames += 1
-                path = frame.get("path")
-                require(path and bundle_path(bundle, path).is_file(), f"extracted video keyframe is missing: {path}", errors)
-            warnings.extend(extraction.get("warnings", []))
+            source_video = extraction.get("source")
+            if source_video:
+                require(bundle_path(bundle, source_video).is_file(), f"video keyframe source is missing: {source_video}", errors)
+            extracted_frames = extraction.get("frames", [])
+            require(isinstance(extracted_frames, list) and all(isinstance(f, dict) for f in extracted_frames),
+                    "video keyframe index frames must be an array of objects", errors)
+            if isinstance(extracted_frames, list):
+                for frame in extracted_frames:
+                    if not isinstance(frame, dict):
+                        continue
+                    extracted_video_frames += 1
+                    path = frame.get("path")
+                    require(path and bundle_path(bundle, path).is_file(), f"extracted video keyframe is missing: {path}", errors)
+            extraction_warnings = extraction.get("warnings", [])
+            require(isinstance(extraction_warnings, list), "video keyframe index warnings must be an array", errors)
+            if isinstance(extraction_warnings, list):
+                warnings.extend(extraction_warnings)
 
     require(isinstance(manifest.get("warnings", []), list), "manifest.warnings must be an array", errors)
     if isinstance(manifest.get("warnings", []), list):

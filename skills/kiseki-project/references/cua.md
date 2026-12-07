@@ -1,6 +1,6 @@
 # CUA operation
 
-Begin a new CUA workflow with `background cua setup`. It installs a missing native Driver and updates the selected channel at most once per day. `windows` and `launch` also prepare a workflow; `status` only checks readiness. Do not insert setup/discovery between a snapshot and its indexed action. Read [CUA integration](../../../docs/cua.md) for exact update controls and service ownership.
+Begin a new CUA workflow with `background cua setup`. It installs a missing native Driver over HTTPS (TLS 1.2+) and checks/applies updates for the selected channel at each workflow start (disable with `--no-update` or `KISEKI_CUA_AUTO_UPDATE=0`). `windows` and `launch` also prepare a workflow; `status` only checks readiness. Do not insert setup/discovery between a snapshot and its indexed action. Read [CUA integration](../../../docs/cua.md) for exact update controls and service ownership.
 
 1. Set `KISEKI_CUA_SESSION` to a task-specific name for concurrent or repeated work. Convenience state/action/feedback commands use that name (default `kiseki`).
 2. Call `start_session` with the same explicit JSON `session` if starting/reviving that named lifecycle. Arbitrary raw calls require their own supported session argument.

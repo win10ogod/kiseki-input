@@ -12,7 +12,7 @@ kiseki background cua windows
 
 `setup`, `windows`, and `launch` are workflow boundaries. They install a missing official Driver, check and apply updates at each workflow start, and start its daemon if necessary. Input commands, state, screenshots, and raw tool calls do not update or restart the provider. After a workflow boundary that updates CUA, acquire fresh state before any indexed action.
 
-Automatic checks use the official `check-update --json --no-cache`; installation uses the official platform installer and updates use `update --apply`. The selected stable/nightly channel is retained. Checks and setup are serialized across Kiseki processes. Failed checks remain visible and are retried at the next workflow start. An installed provider stays usable when a check fails.
+Automatic checks use the official `check-update --json --no-cache`; installation uses the official platform installer over HTTPS-only (TLS 1.2+, staged to a private temporary file before execution and using System32 PowerShell on Windows) and updates use `update --apply`. The selected stable/nightly channel is retained. Checks and setup are serialized across Kiseki processes. Failed checks remain visible and are retried at the next workflow start. An installed provider stays usable when a check fails.
 
 `status` is read-only. On macOS, `status --prompt` requests CuaDriver's Accessibility/Screen Recording grants. macOS startup opens the installed app bundle so its identity owns those grants. Windows/Linux startup launches the provider in the caller's desktop session. A custom daemon endpoint is used as configured and must already be running. Kiseki does not add permission-mode flags or replace the user's provider policies.
 
@@ -73,6 +73,15 @@ End the task's session when finished:
 ```sh
 kiseki background cua call end_session --json '{"session":"kiseki-editing-example"}'
 ```
+
+## Upstream `trycua/cua` (`cua-driver` v0.73+) capabilities & platform notes
+
+Kiseki's `tools`, `describe`, `call`, and `driver -- ...` commands forward directly to whatever version of `cua-driver` is installed on the host, so upstream improvements are immediately reachable without waiting for new Kiseki subcommands:
+
+- **Native MCP server:** Recent `cua-driver` releases (`v0.73+`) ship a built-in MCP server (`kiseki background cua driver -- mcp ...`) exposing the provider's full tool surface directly to MCP clients.
+- **Permission modes & delivery control:** Upstream supports `standard`, `bounded`, and `unrestricted` permission modes plus explicit `delivery_mode` (`background` vs `foreground`) on actions. Kiseki preserves the user's configured policy and never silently downgrades a background refusal into foreground input.
+- **User input observation & browser-use:** Modern `cua-driver` adds `get_user_input_events` (Windows and macOS) and extension-free Chromium browser automation, plus encrypted Computer History previews on macOS — all reachable via `kiseki background cua tools` / `describe` / `call`.
+- **Windows backend specifics:** Upstream `cua-driver` on Windows does not ship a kernel HID driver. Its background path uses UI Automation, `PostMessage`, and `PrintWindow` (returning an explicit `background_unavailable` refusal for targets that reject background messages), while foreground input uses `SendInput` and an optional `cua-driver-uia.exe` helper (`uiAccess="true"`, which on Windows requires code signing and a protected install directory to elevate). Upstream also tracks an Indirect Display Driver (IDD) virtual monitor proposal (`agent_display`, RFC `#9184`) for isolated Windows agent displays; Kiseki keeps native `IbInputSimulator.dll` and `background cua` cleanly separated so users can choose the right backend per task.
 
 ## Updating and service ownership
 

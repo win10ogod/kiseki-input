@@ -1,5 +1,7 @@
 #include "webui/static_assets.hpp"
 
+#include <string>
+
 namespace kiseki::webui {
 
 std::string_view index_html() {
@@ -455,7 +457,8 @@ pre {
 }
 
 std::string_view app_js() {
-    return R"JS(const form = document.querySelector("#config-form");
+    static const std::string content =
+        std::string{R"JS(const form = document.querySelector("#config-form");
 const save = document.querySelector("#save");
 const status = document.querySelector("#status");
 const subtitle = document.querySelector("#subtitle");
@@ -481,6 +484,8 @@ const addAnnotation = document.querySelector("#add-annotation");
 const downloadAnnotations = document.querySelector("#download-annotations");
 const annotationList = document.querySelector("#annotation-list");
 
+const csrfToken = document.querySelector('meta[name="kiseki-token"]')?.content || "";
+
 let config = null;
 let bundle = {
   files: new Map(),
@@ -491,6 +496,8 @@ let bundle = {
   videoKeyframes: null,
   annotations: [],
   frameUrls: new Map(),
+  videoUrl: null,
+  audioUrl: null,
   selectedFrame: null,
   selectedEvent: null,
   playTimer: null
@@ -563,22 +570,43 @@ function collect() {
   };
 }
 
+async function readJsonResponse(response) {
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {error: text || `HTTP ${response.status}`};
+  }
+}
+
+function formatApiError(body, fallback) {
+  if (Array.isArray(body?.issues) && body.issues.length > 0) {
+    const details = body.issues
+      .map((issue) => `${issue.path || "config"}: ${issue.message || "invalid"}`)
+      .join("\n");
+    return `${body.error || fallback}\n${details}`;
+  }
+  return body?.error || fallback;
+}
+
 async function loadConfig() {
   const response = await fetch("/api/config");
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error || "Failed to load configuration");
+  const body = await readJsonResponse(response);
+  if (!response.ok) throw new Error(formatApiError(body, "Failed to load configuration"));
   populate(body);
   status.textContent = "";
 }
 
 async function saveConfig() {
+  const headers = {"Content-Type": "application/json"};
+  if (csrfToken) headers["X-Kiseki-Token"] = csrfToken;
   const response = await fetch("/api/config", {
     method: "PUT",
-    headers: {"Content-Type": "application/json"},
+    headers,
     body: JSON.stringify(collect())
   });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error || "Failed to save configuration");
+  const body = await readJsonResponse(response);
+  if (!response.ok) throw new Error(formatApiError(body, "Failed to save configuration"));
   populate(body);
   status.textContent = "Saved";
 }
@@ -658,7 +686,7 @@ function setSelectionLabel() {
 }
 
 function renderFrames() {
-  frameList.innerHTML = "";
+  frameList.replaceChildren();
   const frames = bundle.manifest?.keyframes || [];
   for (const frame of frames) {
     const button = document.createElement("button");
@@ -674,7 +702,7 @@ function renderFrames() {
 }
 
 function renderEvents() {
-  eventList.innerHTML = "";
+  eventList.replaceChildren();
   const actions = bundle.actions.length ? bundle.actions : bundle.events;
   for (const event of actions) {
     const index = event.index !== undefined ? event.index : event.actionIndex;
@@ -687,7 +715,8 @@ function renderEvents() {
     eventList.appendChild(button);
   }
 }
-
+)JS"} +
+        std::string{R"JS(
 function markActive(container, index) {
   container.querySelectorAll(".list-item").forEach((item) => {
     item.classList.toggle("active", item.dataset.index === String(index));
@@ -705,6 +734,10 @@ function selectFrame(index) {
     frameImage.src = bundle.frameUrls.get(index);
     frameImage.alt = frameLabel(frame);
     frameImage.style.display = "block";
+  } else {
+    frameImage.removeAttribute("src");
+    frameImage.alt = "";
+    frameImage.style.display = "none";
   }
   bundle.selectedFrame = index;
   markActive(frameList, index);
@@ -724,7 +757,9 @@ function frameDelay(index) {
   const current = frames[index];
   const next = frames[index + 1];
   if (!current || !next) return 500;
-  return Math.max(80, next.timestampMs - current.timestampMs);
+  const delta = Number(next.timestampMs) - Number(current.timestampMs);
+  if (!Number.isFinite(delta)) return 500;
+  return Math.max(80, delta);
 }
 
 function playFrameSequence(index = 0) {
@@ -768,35 +803,56 @@ async function renderTranscript(file) {
 }
 
 function setVideo(file) {
+  if (bundle.videoUrl) {
+    URL.revokeObjectURL(bundle.videoUrl);
+    bundle.videoUrl = null;
+  }
   if (!file) {
     videoPlayer.removeAttribute("src");
     videoPlayer.style.display = "none";
     return;
   }
-  videoPlayer.src = URL.createObjectURL(file);
+  bundle.videoUrl = URL.createObjectURL(file);
+  videoPlayer.src = bundle.videoUrl;
   videoPlayer.style.display = "block";
 }
 
 function setAudio(file) {
+  if (bundle.audioUrl) {
+    URL.revokeObjectURL(bundle.audioUrl);
+    bundle.audioUrl = null;
+  }
   if (!file) {
     audioPlayer.removeAttribute("src");
     audioPlayer.style.display = "none";
     return;
   }
-  audioPlayer.src = URL.createObjectURL(file);
+  bundle.audioUrl = URL.createObjectURL(file);
+  audioPlayer.src = bundle.audioUrl;
   audioPlayer.style.display = "block";
 }
 
+function safeIndex(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
 function renderAnnotations() {
-  annotationList.innerHTML = "";
+  annotationList.replaceChildren();
   for (const annotation of bundle.annotations) {
+    if (!annotation || typeof annotation !== "object") continue;
     const item = document.createElement("div");
     item.className = "annotation";
     const target = [];
-    if (annotation.frameIndex !== undefined) target.push(`frame ${annotation.frameIndex}`);
-    if (annotation.eventIndex !== undefined) target.push(`event ${annotation.eventIndex}`);
-    item.innerHTML = `<strong>${target.join(" / ")}</strong><p></p>`;
-    item.querySelector("p").textContent = annotation.text;
+    const frameIndex = safeIndex(annotation.frameIndex);
+    const eventIndex = safeIndex(annotation.eventIndex);
+    if (frameIndex !== null) target.push(`frame ${frameIndex}`);
+    if (eventIndex !== null) target.push(`event ${eventIndex}`);
+    const title = document.createElement("strong");
+    title.textContent = target.join(" / ");
+    const body = document.createElement("p");
+    body.textContent = annotation.text === undefined || annotation.text === null ? "" : String(annotation.text);
+    item.appendChild(title);
+    item.appendChild(body);
     annotationList.appendChild(item);
   }
   downloadAnnotations.disabled = bundle.annotations.length === 0;
@@ -810,8 +866,10 @@ function addCurrentAnnotation() {
     createdAtUtc: new Date().toISOString(),
     text
   };
-  if (bundle.selectedFrame !== null) annotation.frameIndex = bundle.selectedFrame;
-  if (bundle.selectedEvent !== null) annotation.eventIndex = bundle.selectedEvent;
+  const frameIndex = safeIndex(bundle.selectedFrame);
+  const eventIndex = safeIndex(bundle.selectedEvent);
+  if (frameIndex !== null) annotation.frameIndex = frameIndex;
+  if (eventIndex !== null) annotation.eventIndex = eventIndex;
   bundle.annotations.push(annotation);
   annotationText.value = "";
   renderAnnotations();
@@ -823,16 +881,22 @@ function downloadCurrentAnnotations() {
     annotations: bundle.annotations
   };
   const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], {type: "application/json"});
+  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
+  link.href = url;
   link.download = "annotations.json";
   link.click();
-  URL.revokeObjectURL(link.href);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function loadTeachingBundle(files) {
   pauseFrameSequence();
   for (const url of bundle.frameUrls.values()) URL.revokeObjectURL(url);
+  if (bundle.videoUrl) URL.revokeObjectURL(bundle.videoUrl);
+  if (bundle.audioUrl) URL.revokeObjectURL(bundle.audioUrl);
+  frameImage.removeAttribute("src");
+  frameImage.alt = "";
+  frameImage.style.display = "none";
   bundle = {
     files: new Map(),
     manifest: null,
@@ -842,6 +906,8 @@ async function loadTeachingBundle(files) {
     videoKeyframes: null,
     annotations: [],
     frameUrls: new Map(),
+    videoUrl: null,
+    audioUrl: null,
     selectedFrame: null,
     selectedEvent: null,
     playTimer: null
@@ -901,6 +967,13 @@ document.querySelectorAll(".tab").forEach((button) => {
   button.addEventListener("click", () => setView(button.dataset.view));
 });
 
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveConfig().catch((error) => {
+    status.textContent = error.message;
+  });
+});
+
 save.addEventListener("click", () => {
   saveConfig().catch((error) => {
     status.textContent = error.message;
@@ -938,7 +1011,8 @@ downloadAnnotations.addEventListener("click", downloadCurrentAnnotations);
 
 loadConfig().catch((error) => {
   status.textContent = error.message;
-});)JS";
+});)JS"};
+    return content;
 }
 
 }
