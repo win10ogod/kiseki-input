@@ -1,0 +1,91 @@
+name: Auto Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version increment from latest vX.Y.Z tag (or custom)'
+        required: true
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      version:
+        description: 'Explicit version when bump=custom (e.g. 0.1.0 or v0.1.0)'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as a prerelease'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Create as a draft release instead of publishing immediately'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  prepare-tag:
+    name: Compute and tag release
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      release_tag: ${{ steps.tag.outputs.release_tag }}
+    steps:
+      - name: Enforce master branch
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/master" ]]; then
+            echo "Auto Release must be run from the master branch (got $GITHUB_REF)" >&2
+            exit 2
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Create annotated release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          next_tag="$(python3 scripts/compute_release_tag.py --bump "$BUMP" --version "$CUSTOM_VERSION")"
+          echo "Creating annotated release tag $next_tag at $GITHUB_SHA"
+          tag_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" \
+            -f tag="$next_tag" \
+            -f message="Release $next_tag" \
+            -f object="$GITHUB_SHA" \
+            -f type="commit" \
+            -f "tagger[name]=github-actions[bot]" \
+            -f "tagger[email]=41898282+github-actions[bot]@users.noreply.github.com" \
+            -f "tagger[date]=$tag_date" \
+            --jq .sha)"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$next_tag" \
+            -f sha="$tag_sha" >/dev/null
+          echo "release_tag=$next_tag" >> "$GITHUB_OUTPUT"
+
+  build-and-publish:
+    name: Build 5 platforms and publish GitHub Release
+    needs: prepare-tag
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      release_tag: ${{ needs.prepare-tag.outputs.release_tag }}
+      prerelease: ${{ inputs.prerelease }}
+      draft: ${{ inputs.draft }}
+    secrets: inherit
