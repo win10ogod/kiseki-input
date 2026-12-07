@@ -1,18 +1,68 @@
-# CUA operation
+# CUA Background Recipe (Zero-Guesswork Workflow)
 
-Begin a new CUA workflow with `background cua setup`. It installs a missing native Driver, checks for an update at most once per 24 hours (the Driver's own cache; `background cua update` checks now) and applies it, and starts the daemon. `windows` and `launch` also prepare a workflow; `status` only checks readiness. Do not insert setup/discovery between a snapshot and its element action. Read [CUA integration](../../../docs/cua.md) for update controls, installer side effects, Driver 0.49 changes and service ownership.
+Use this file whenever the task uses `kiseki background cua ...`.
 
-1. Set `KISEKI_CUA_SESSION` to a task-specific name for concurrent or repeated work. Convenience state/action/feedback commands use that name (default `kiseki`).
-2. Start it with `background cua session start` (or `call start_session` with that `session`). A session ends after five idle minutes or `session end`; Kiseki starts a session you named again once when the provider says it ended.
-3. Discover PID/window IDs in the current host/session (`windows --pid`/`--app`); reuse the task's established app. `launch --name` is portable; macOS bundle IDs, Windows `--aumid`/`--path` and launch paths come from the installed provider's `launch_app` schema.
-4. Read `state --pid ... --window-id ... --output ...`. Retain the `snapshot_id`, the `[N]` row or element token, and the screenshot's pixel frame. Without `--output`, state takes no screenshot. A truncated tree or a reduced screenshot is noted on stderr; use `--max-elements`, `--query`, `--timeout-ms`, `--full-output` or `--max-image-dimension 0` as the task needs.
-5. Address elements with `--element-token SNAPSHOT:N`, or `--element-index N --snapshot-id SNAPSHOT` (sent as that token) for click/text/key/hotkey. An index without its snapshot is rejected. Re-observe when the app changes (`state --since latest` returns only changes). Do not replace a stale token with an unverified index.
-6. x/y use the pixels of the window's latest capture: effective ratio `screenshot_width / window_bounds.width`, not `screenshot_scale`. Make `state --output` or `screenshot` the latest read before x/y actions; after a structural read the provider refuses them (`screenshot_context_missing`). After `text --element-token`, read the whole value back.
-7. Confirm the app effect with fresh structured state or a screenshot. Keep current-session native input separate from selected-window CUA requests.
-8. End the task's named session when complete. Stop a daemon only if the task owns it and no further use is requested.
+## 5-Step Copy-Paste Workflow
 
-Use `background cua tools` and `describe TOOL` to learn the installed provider. `call TOOL --file request.json` preserves all JSON fields, including new tools and platform-specific options. This is the route for scroll, window geometry, `run_steps`, or any capability not covered by convenience flags. `--delivery-mode` is an explicit user choice; never change delivery mode or reduce precision fields to turn an error into success.
+Run these 5 steps in order. Do **not** skip steps or insert `setup` between Step 4 and Step 5.
 
-Screenshots use `get_window_state` without the tree walk; `--pid` skips the window lookup. JPEG (`.jpg` output or `--format jpeg`) works where the Driver offers `screenshot_format` (macOS 0.49.9); elsewhere Kiseki reports it unavailable and writes nothing. `draw` sends each segment as its own drag, batched through `run_steps`; it is not one held stroke. Cursor colors are installed themes (`cursor-theme -- list`, `theme`); `feedback style` and the colors of `feedback preset` need a Driver older than 0.25.
+```bash
+# Step 1: Prepare CUA ONCE at workflow start (installs if missing, 24h update check, starts daemon)
+"$kiseki_exe" background cua setup
+"$kiseki_exe" background cua status
 
-When setup reports a warning, keep it in the result. An offline check leaves the installed version usable; first-time installation failure needs its exact installer error. Kiseki-started installs and updates skip `cua-driver connect`, `cua-driver test`, shell PATH edits on update and (Windows) the elevated logon task. macOS permissions belong to CuaDriver.app; Windows/Linux need the target graphical session. A custom `KISEKI_CUA_DRIVER`, version pin or `KISEKI_CUA_SOCKET` stays under its owner's control.
+# Step 2: Name and start a dedicated session for this task
+export KISEKI_CUA_SESSION="kiseki-task-<short-id>"
+"$kiseki_exe" background cua session start
+
+# Step 3: Discover target PID and window_id in CUA's namespace
+"$kiseki_exe" background cua windows
+
+# Step 4: Observe state (add --output FILE whenever you need a screenshot or will use x/y clicks)
+"$kiseki_exe" background cua state --pid "$pid" --window-id "$win_id" --output "$run_dir/cua-before.png"
+
+# Step 5: Act using the CURRENT snapshot's element_token (preferred) OR latest screenshot x/y, then re-observe
+"$kiseki_exe" background cua click --pid "$pid" --window-id "$win_id" --element-token "$snapshot_id:$row"
+"$kiseki_exe" background cua state --pid "$pid" --window-id "$win_id" --since latest --output "$run_dir/cua-after.png"
+
+# Finish: end your named session (stop daemon ONLY if this task owns it and no more CUA work is needed)
+"$kiseki_exe" background cua session end
+```
+
+---
+
+## 6 Non-Negotiable CUA Rules
+
+1. **Always address elements with `--element-token SNAPSHOT:N`** (or `--element-index N --snapshot-id SNAPSHOT`). Never send `--element-index` without `--snapshot-id`, and never reuse an old snapshot token after a newer tree read.
+2. **Always capture before `x/y` actions:** `state` without `--output` takes no screenshot and leaves no pixel frame (`screenshot_context_missing`). Make `state --output` or `screenshot` the latest read before any `x/y` click or drag.
+3. **Never trust `screenshot_scale` for `x/y` math:** `x/y` uses the pixels of the window's latest capture (`effective_ratio = screenshot_width / window_bounds.width`). Pass `--max-image-dimension 0` when native pixel precision is required.
+4. **Read back after `text --element-token`:** re-observe the element's full value to verify whether text replaced or inserted at the caret.
+5. **Never silently change `--delivery-mode`:** `--delivery-mode background|foreground` is an explicit user choice. Never switch a refused `background` action to `foreground` to hide an error.
+6. **Never insert `setup` / `windows` / `launch` between a `state` snapshot and its action:** workflow-boundary commands may update/restart the daemon and invalidate snapshot IDs.
+
+---
+
+## Quick Lookup: Need / Error → Exact Command
+
+| Need or Error | Exact command / action |
+| --- | --- |
+| Workflow does nothing / daemon unhealthy | `"$kiseki_exe" background cua health` (check WindowServer / session readiness) |
+| `daemon is not running` | Run `"$kiseki_exe" background cua setup` (or check custom `KISEKI_CUA_SOCKET` owner) |
+| `screenshot_context_missing` | Run `background cua state --pid "$pid" --window-id "$win_id" --output "$run_dir/frame.png"` right before the `x/y` action |
+| Tree truncated or screenshot downscaled (stderr warning) | Re-run `state` with `--max-elements`, `--query`, `--timeout-ms`, `--full-output`, or `--max-image-dimension 0` |
+| Session expired (5 min idle) | Kiseki automatically revives your named `KISEKI_CUA_SESSION` once; if still failing, run `background cua session start` |
+| `unknown argument` or need a newer upstream CUA tool (`scroll`, `run_steps`, `get_user_input_events`, etc.) | `"$kiseki_exe" background cua tools` → `describe <tool>` → `call <tool> --file request.json` (pass `session` inside JSON when needed) |
+| Browser semantic automation | `"$kiseki_exe" background cua browser state\|prepare\|navigate\|click\|type\|dialog\|upload\|download\|pointer\|select --json ...` |
+| Draw multi-segment path | `"$kiseki_exe" background cua draw ...` (each segment is a press-drag-release batched via `run_steps`; not one held stroke) |
+| Screenshot only (skip tree walk) | `"$kiseki_exe" background cua screenshot --pid "$pid" --window-id "$win_id" --output "$run_dir/win.png"` (`.jpg`/`--format jpeg` only where Driver supports it, e.g. macOS 0.49.9) |
+| Agent cursor overlay / theme | `background cua feedback status\|enable\|disable\|motion\|preset`; themes via `cursor-theme -- list` and `theme --json '{"theme_id":"cua.default"}'` |
+| Skip / disable automatic updates | `--no-update` for one setup, or `KISEKI_CUA_AUTO_UPDATE=0`; exact pin via `KISEKI_CUA_DRIVER`, `CUA_DRIVER_RS_VERSION`, or `KISEKI_CUA_SOCKET` |
+
+---
+
+## Lifecycle & Safety Notes (Reference Only)
+
+- `setup`, `windows`, and `launch` prepare the workflow (install missing Driver over HTTPS TLS 1.2+, check updates at most once per 24 hours via cache, start daemon). `status` is read-only.
+- Kiseki-started installs/updates opt out of `cua-driver connect`, `cua-driver test`, shell PATH edits on update, and the Windows elevated logon task.
+- If `setup` reports a warning (e.g. offline update check), keep the warning in your report; an installed Driver remains usable.
+- Full contract and Driver 0.39–0.73+ details: [docs/cua.md](../../../docs/cua.md).

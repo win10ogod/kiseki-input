@@ -32,6 +32,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Linux development and packaging dependencies
         if: runner.os == 'Linux'
         run: |
@@ -44,6 +46,7 @@ jobs:
           repository: Chaoses-Ib/IbInputSimulator
           ref: f162f9b53eeed44a7a5028b54dd40fec34e1535d
           path: dependencies/IbInputSimulator
+          persist-credentials: false
       - name: Windows dependencies and NSIS
         if: runner.os == 'Windows'
         shell: pwsh
@@ -107,6 +110,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           pattern: packages-*
@@ -118,7 +123,13 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python3 scripts/package_checksums.py packages --verify
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$RELEASE_TAG" --json isDraft -q .isDraft)"
+            if [[ "$is_draft" != "true" ]]; then
+              echo "Refusing to overwrite an already-published release: $RELEASE_TAG" >&2
+              exit 2
+            fi
+          else
             gh release create "$RELEASE_TAG" --verify-tag --title "Kiseki Input $RELEASE_TAG" --notes-file docs/release-notes.md --draft
           fi
           gh release upload "$RELEASE_TAG" packages/* --clobber

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -38,16 +39,26 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <ApplicationServices/ApplicationServices.h>
+#include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #else
+#include <fcntl.h>
+#include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #ifdef KISEKI_HAS_X11
 #include <X11/XKBlib.h>
 #include <X11/Xlib.h>
@@ -133,51 +144,64 @@ std::filesystem::path make_relative(const std::filesystem::path& root, const std
     return relative;
 }
 
-void write_json_file(const std::filesystem::path& path, const nlohmann::json& json) {
-    std::ofstream file{path, std::ios::binary};
-    if (!file) {
-        throw std::runtime_error{"failed to open " + path.string()};
-    }
-    file << json.dump(2) << '\n';
+std::string path_to_utf8(const std::filesystem::path& path) {
+    const auto u8 = path.u8string();
+    return std::string(u8.begin(), u8.end());
 }
 
-void write_text_file(const std::filesystem::path& path, std::string_view text) {
-    std::ofstream file{path, std::ios::binary};
-    if (!file) {
-        throw std::runtime_error{"failed to open " + path.string()};
-    }
-    file << text;
+std::filesystem::path utf8_to_path(std::string_view value) {
+    return std::filesystem::u8path(value.begin(), value.end());
 }
 
-std::string shell_quote(const std::filesystem::path& path) {
-    std::string value = path.string();
-#ifdef _WIN32
-    std::string quoted = "\"";
-    for (char c : value) {
-        if (c == '"') {
-            quoted += "\\\"";
-        } else {
-            quoted.push_back(c);
-        }
-    }
-    quoted += "\"";
-    return quoted;
+void restrict_file_mode(const std::filesystem::path& path) {
+#ifndef _WIN32
+    chmod(path.c_str(), 0600);
 #else
-    std::string quoted = "'";
-    for (char c : value) {
-        if (c == '\'') {
-            quoted += "'\\''";
-        } else {
-            quoted.push_back(c);
-        }
-    }
-    quoted += "'";
-    return quoted;
+    (void)path;
 #endif
 }
 
-std::string shell_quote_arg(std::string_view value) {
-    return shell_quote(std::filesystem::path{std::string{value}});
+void ensure_private_dir(const std::filesystem::path& directory) {
+    std::error_code ec;
+    const bool existed = std::filesystem::exists(directory, ec);
+    ec.clear();
+    std::filesystem::create_directories(directory, ec);
+    if (ec) {
+        throw std::runtime_error{"failed to create directory " + path_to_utf8(directory) + ": " + ec.message()};
+    }
+#ifndef _WIN32
+    if (!existed) {
+        chmod(directory.c_str(), 0700);
+    }
+#endif
+}
+
+void write_json_file(const std::filesystem::path& path, const nlohmann::json& json) {
+    std::error_code ec;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
+        throw std::runtime_error{"refusing to overwrite symlink " + path_to_utf8(path)};
+    }
+    std::ofstream file{path, std::ios::binary | std::ios::trunc};
+    if (!file) {
+        throw std::runtime_error{"failed to open " + path_to_utf8(path)};
+    }
+    file << json.dump(2) << '\n';
+    file.close();
+    restrict_file_mode(path);
+}
+
+void write_text_file(const std::filesystem::path& path, std::string_view text) {
+    std::error_code ec;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
+        throw std::runtime_error{"refusing to overwrite symlink " + path_to_utf8(path)};
+    }
+    std::ofstream file{path, std::ios::binary | std::ios::trunc};
+    if (!file) {
+        throw std::runtime_error{"failed to open " + path_to_utf8(path)};
+    }
+    file << text;
+    file.close();
+    restrict_file_mode(path);
 }
 
 std::filesystem::path absolute_path(const std::filesystem::path& path) {
@@ -186,28 +210,63 @@ std::filesystem::path absolute_path(const std::filesystem::path& path) {
     return error ? path : absolute;
 }
 
+#ifdef _WIN32
+std::string env_utf8(const wchar_t* name) {
+    const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+    if (size == 0) return {};
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+    const DWORD copied = GetEnvironmentVariableW(name, wide.data(), size);
+    if (copied == 0 || copied >= size) return {};
+    wide.resize(copied);
+    const int utf8_len =
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (utf8_len <= 0) return {};
+    std::string out(static_cast<std::size_t>(utf8_len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), utf8_len, nullptr, nullptr);
+    return out;
+}
+#else
+std::string posix_home_dir() {
+    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] == '/') {
+        return home;
+    }
+    struct passwd pwd {};
+    struct passwd* result = nullptr;
+    long buf_size = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if (buf_size <= 0 || buf_size > 16384) buf_size = 4096;
+    std::string buffer(static_cast<std::size_t>(buf_size), '\0');
+    if (getpwuid_r(getuid(), &pwd, buffer.data(), buffer.size(), &result) == 0 &&
+        result != nullptr && result->pw_dir != nullptr && result->pw_dir[0] == '/') {
+        return result->pw_dir;
+    }
+    return {};
+}
+#endif
+
 std::filesystem::path user_state_directory() {
 #ifdef _WIN32
-    if (const char* local_app_data = std::getenv("LOCALAPPDATA"); local_app_data != nullptr && local_app_data[0] != '\0') {
-        return std::filesystem::path{local_app_data} / "KisekiInput";
+    if (const auto local_app_data = env_utf8(L"LOCALAPPDATA"); !local_app_data.empty()) {
+        return utf8_to_path(local_app_data) / "KisekiInput";
     }
-    if (const char* app_data = std::getenv("APPDATA"); app_data != nullptr && app_data[0] != '\0') {
-        return std::filesystem::path{app_data} / "KisekiInput";
+    if (const auto app_data = env_utf8(L"APPDATA"); !app_data.empty()) {
+        return utf8_to_path(app_data) / "KisekiInput";
     }
     return std::filesystem::temp_directory_path() / "KisekiInput";
 #elif defined(__APPLE__)
-    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-        return std::filesystem::path{home} / "Library" / "Application Support" / "KisekiInput";
+    if (const auto home = posix_home_dir(); !home.empty()) {
+        return utf8_to_path(home) / "Library" / "Application Support" / "KisekiInput";
     }
-    return std::filesystem::temp_directory_path() / "kiseki-input";
+    return std::filesystem::temp_directory_path() /
+           ("kiseki-input-" + std::to_string(static_cast<unsigned long long>(geteuid())));
 #else
-    if (const char* state_home = std::getenv("XDG_STATE_HOME"); state_home != nullptr && state_home[0] != '\0') {
+    if (const char* state_home = std::getenv("XDG_STATE_HOME"); state_home != nullptr && state_home[0] == '/') {
         return std::filesystem::path{state_home} / "kiseki-input";
     }
-    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-        return std::filesystem::path{home} / ".local" / "state" / "kiseki-input";
+    if (const auto home = posix_home_dir(); !home.empty()) {
+        return utf8_to_path(home) / ".local" / "state" / "kiseki-input";
     }
-    return std::filesystem::temp_directory_path() / "kiseki-input";
+    return std::filesystem::temp_directory_path() /
+           ("kiseki-input-" + std::to_string(static_cast<unsigned long long>(geteuid())));
 #endif
 }
 
@@ -228,7 +287,7 @@ std::filesystem::path default_log_file(const std::filesystem::path& output_direc
 }
 
 std::string path_string_for_arg(const std::filesystem::path& path) {
-    return path.string();
+    return path_to_utf8(path);
 }
 
 struct ActiveRecording {
@@ -243,9 +302,27 @@ struct ActiveRecording {
 nlohmann::json read_json_file(const std::filesystem::path& path) {
     std::ifstream file{path, std::ios::binary};
     if (!file) {
-        throw std::runtime_error{"failed to open " + path.string()};
+        throw std::runtime_error{"failed to open " + path_to_utf8(path)};
     }
     return nlohmann::json::parse(file);
+}
+
+bool path_strictly_inside(const std::filesystem::path& candidate, const std::filesystem::path& root) {
+    std::error_code ec_a, ec_b;
+    const auto resolved_root = std::filesystem::weakly_canonical(absolute_path(root), ec_a);
+    const auto resolved_parent = std::filesystem::weakly_canonical(absolute_path(candidate).parent_path(), ec_b);
+    if (ec_a || ec_b || candidate.filename().empty()) {
+        return false;
+    }
+    const auto resolved_candidate = (resolved_parent / candidate.filename()).lexically_normal();
+    const auto rel = resolved_candidate.lexically_relative(resolved_root);
+    if (rel.empty() || rel.is_absolute()) {
+        return false;
+    }
+    for (const auto& part : rel) {
+        if (part == "..") return false;
+    }
+    return true;
 }
 
 ActiveRecording read_active_recording(const std::filesystem::path& state_file) {
@@ -260,10 +337,10 @@ ActiveRecording read_active_recording(const std::filesystem::path& state_file) {
             return active;
         }
         active.pid = json.value("pid", static_cast<std::uint64_t>(0));
-        active.output_directory = json.value("outputDirectory", std::string{});
-        active.stop_file = json.value("stopFile", std::string{});
-        active.log_file = json.value("logFile", std::string{});
-        active.valid = active.pid != 0 && !active.stop_file.empty();
+        active.output_directory = utf8_to_path(json.value("outputDirectory", std::string{}));
+        active.stop_file = utf8_to_path(json.value("stopFile", std::string{}));
+        active.log_file = utf8_to_path(json.value("logFile", std::string{}));
+        active.valid = active.pid != 0 && !active.output_directory.empty() && !active.stop_file.empty();
     } catch (...) {
         active.valid = false;
     }
@@ -275,6 +352,9 @@ bool process_alive(std::uint64_t pid) {
         return false;
     }
 #ifdef _WIN32
+    if (pid > std::numeric_limits<DWORD>::max()) {
+        return false;
+    }
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
     if (process == nullptr) {
         return false;
@@ -284,10 +364,11 @@ bool process_alive(std::uint64_t pid) {
     CloseHandle(process);
     return alive;
 #else
-    if (kill(static_cast<pid_t>(pid), 0) == 0) {
-        return true;
+    if (pid > static_cast<std::uint64_t>(std::numeric_limits<pid_t>::max())) {
+        return false;
     }
-    return errno == EPERM;
+    // Only treat processes owned by this user as alive; EPERM indicates another user's PID (e.g., PID 1).
+    return kill(static_cast<pid_t>(pid), 0) == 0;
 #endif
 }
 
@@ -303,7 +384,7 @@ void write_active_recording_state(
     const std::filesystem::path& stop_file,
     const std::filesystem::path& log_file) {
     if (!state_file.parent_path().empty()) {
-        std::filesystem::create_directories(state_file.parent_path());
+        ensure_private_dir(state_file.parent_path());
     }
     write_json_file(
         state_file,
@@ -311,9 +392,9 @@ void write_active_recording_state(
             {"schemaVersion", 1},
             {"kind", "kiseki-teach-active-recording"},
             {"pid", pid},
-            {"outputDirectory", absolute_path(output_directory).string()},
-            {"stopFile", absolute_path(stop_file).string()},
-            {"logFile", absolute_path(log_file).string()},
+            {"outputDirectory", path_to_utf8(absolute_path(output_directory))},
+            {"stopFile", path_to_utf8(absolute_path(stop_file))},
+            {"logFile", path_to_utf8(absolute_path(log_file))},
             {"startedAtUtc", utc_stamp()},
         });
 }
@@ -416,11 +497,139 @@ std::wstring quote_windows_arg(const std::wstring& arg) {
 }
 #endif
 
+std::filesystem::path find_absolute_tool(const std::string& name) {
+#ifdef _WIN32
+    const auto raw_path = env_utf8(L"PATH");
+    if (raw_path.empty()) return {};
+    std::istringstream stream{raw_path};
+    std::string segment;
+    const std::vector<std::string> candidates = name.ends_with(".exe")
+        ? std::vector<std::string>{name}
+        : std::vector<std::string>{name + ".exe", name};
+    while (std::getline(stream, segment, ';')) {
+        if (segment.size() >= 2 && segment.front() == '"' && segment.back() == '"') {
+            segment = segment.substr(1, segment.size() - 2);
+        }
+        if (segment.empty()) continue;
+        const auto dir = utf8_to_path(segment);
+        if (!dir.is_absolute()) continue;
+        for (const auto& candidate_name : candidates) {
+            const auto candidate = dir / candidate_name;
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(candidate, ec)) {
+                return candidate;
+            }
+        }
+    }
+    return {};
+#else
+    const char* raw_path = std::getenv("PATH");
+    if (raw_path == nullptr) return {};
+    std::istringstream stream{raw_path};
+    std::string segment;
+    while (std::getline(stream, segment, ':')) {
+        if (segment.empty() || segment.front() != '/') continue;
+        const auto candidate = std::filesystem::path{segment} / name;
+        struct stat st {};
+        if (stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(candidate.c_str(), X_OK) == 0) {
+            return candidate;
+        }
+    }
+    return {};
+#endif
+}
+
+int run_tool_process(const std::string& tool_name, const std::vector<std::string>& args) {
+    for (const auto& arg : args) {
+        if (arg.find('\0') != std::string::npos) {
+            return 2;
+        }
+    }
+    const auto binary = find_absolute_tool(tool_name);
+    if (binary.empty()) {
+        return 127;
+    }
+#ifdef _WIN32
+    std::wstring command_line = quote_windows_arg(binary.wstring());
+    for (const auto& arg : args) {
+        command_line.push_back(L' ');
+        command_line += quote_windows_arg(utf8_to_wide(arg));
+    }
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process_info{};
+    const BOOL created = CreateProcessW(
+        binary.wstring().c_str(),
+        command_line.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &startup,
+        &process_info);
+    if (created == 0) {
+        return 2;
+    }
+    WaitForSingleObject(process_info.hProcess, INFINITE);
+    DWORD exit_code = 2;
+    GetExitCodeProcess(process_info.hProcess, &exit_code);
+    CloseHandle(process_info.hThread);
+    CloseHandle(process_info.hProcess);
+    return static_cast<int>(exit_code);
+#else
+    std::vector<std::string> argv_storage;
+    argv_storage.reserve(args.size() + 1);
+    argv_storage.push_back(binary.string());
+    argv_storage.insert(argv_storage.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(argv_storage.size() + 1);
+    for (auto& item : argv_storage) {
+        argv.push_back(item.data());
+    }
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    const int err = posix_spawn(&pid, binary.c_str(), nullptr, nullptr, argv.data(), environ);
+    if (err != 0) {
+        return 2;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 2;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 2;
+#endif
+}
+
+std::filesystem::path default_transcribe_script_path() {
+    try {
+        const auto exe_dir = current_executable_path().parent_path();
+        const std::vector<std::filesystem::path> candidates{
+            exe_dir / ".." / "share" / "kiseki" / "tools" / "teach_transcribe.py",
+            exe_dir / ".." / ".." / "tools" / "teach_transcribe.py",
+            exe_dir / ".." / "tools" / "teach_transcribe.py",
+            exe_dir / "tools" / "teach_transcribe.py",
+        };
+        for (const auto& candidate : candidates) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(candidate, ec)) {
+                return std::filesystem::weakly_canonical(candidate, ec);
+            }
+        }
+    } catch (...) {
+    }
+    return {};
+}
+
 std::vector<std::string> build_worker_args(
     const RecordOptions& options,
     const std::filesystem::path& output_directory,
     const std::filesystem::path& state_file,
-    const std::filesystem::path& stop_file) {
+    const std::filesystem::path& stop_file,
+    const std::filesystem::path& staged_instruction_file) {
     std::vector<std::string> args{
         "teach",
         "record",
@@ -448,12 +657,11 @@ std::vector<std::string> build_worker_args(
         args.push_back("--no-video-keyframes");
     }
     if (!options.title.empty()) {
-        args.push_back("--title");
-        args.push_back(options.title);
+        args.push_back("--title=" + options.title);
     }
-    if (!options.instruction_text.empty()) {
-        args.push_back("--text");
-        args.push_back(options.instruction_text);
+    if (!staged_instruction_file.empty()) {
+        args.push_back("--text-file");
+        args.push_back(path_string_for_arg(staged_instruction_file));
     }
     if (!options.video_file.empty()) {
         args.push_back("--video-file");
@@ -477,7 +685,12 @@ std::uint64_t spawn_recording_worker(
     const std::filesystem::path& stop_file,
     const std::filesystem::path& log_file) {
     const auto executable = current_executable_path();
-    const auto args = build_worker_args(options, output_directory, state_file, stop_file);
+    std::filesystem::path staged_instruction_file;
+    if (!options.instruction_text.empty()) {
+        staged_instruction_file = output_directory / "instruction.txt";
+        write_text_file(staged_instruction_file, options.instruction_text);
+    }
+    const auto args = build_worker_args(options, output_directory, state_file, stop_file, staged_instruction_file);
 
 #ifdef _WIN32
     std::wstring command_line = quote_windows_arg(executable.wstring());
@@ -522,7 +735,7 @@ std::uint64_t spawn_recording_worker(
 
     PROCESS_INFORMATION process_information{};
     const BOOL created = CreateProcessW(
-        nullptr,
+        executable.wstring().c_str(),
         command_line.data(),
         nullptr,
         nullptr,
@@ -544,38 +757,87 @@ std::uint64_t spawn_recording_worker(
     CloseHandle(process_information.hProcess);
     return pid;
 #else
-    const pid_t pid = fork();
-    if (pid < 0) {
+    ensure_private_dir(log_file.parent_path());
+    std::vector<std::string> argv_storage;
+    argv_storage.reserve(args.size() + 1);
+    argv_storage.push_back(executable.string());
+    argv_storage.insert(argv_storage.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(argv_storage.size() + 1);
+    for (auto& arg : argv_storage) {
+        argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+    const std::string exe_str = executable.string();
+    const std::string log_str = log_file.string();
+
+    int pid_pipe[2]{-1, -1};
+    if (pipe(pid_pipe) != 0) {
+        throw std::runtime_error{"failed to create worker pipe"};
+    }
+    fcntl(pid_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pid_pipe[1], F_SETFD, FD_CLOEXEC);
+
+    // Double-fork detached worker so it never becomes a zombie in the caller.
+    const pid_t first = fork();
+    if (first < 0) {
+        close(pid_pipe[0]);
+        close(pid_pipe[1]);
         throw std::runtime_error{"failed to fork recording worker process"};
     }
-    if (pid == 0) {
-        setsid();
-        std::filesystem::create_directories(log_file.parent_path());
-        FILE* log = std::freopen(log_file.string().c_str(), "w", stdout);
-        if (log != nullptr) {
-            std::freopen(log_file.string().c_str(), "a", stderr);
+    if (first == 0) {
+        close(pid_pipe[0]);
+        if (setsid() < 0) {
+            _exit(127);
         }
-        std::vector<std::string> argv_storage;
-        argv_storage.reserve(args.size() + 1);
-        argv_storage.push_back(executable.string());
-        argv_storage.insert(argv_storage.end(), args.begin(), args.end());
-        std::vector<char*> argv;
-        argv.reserve(argv_storage.size() + 1);
-        for (auto& arg : argv_storage) {
-            argv.push_back(arg.data());
+        const pid_t grandchild = fork();
+        if (grandchild < 0) {
+            _exit(127);
         }
-        argv.push_back(nullptr);
-        execv(executable.string().c_str(), argv.data());
+        if (grandchild > 0) {
+            static_cast<void>(write(pid_pipe[1], &grandchild, sizeof(grandchild)));
+            close(pid_pipe[1]);
+            _exit(0);
+        }
+        close(pid_pipe[1]);
+        const int null_fd = open("/dev/null", O_RDONLY);
+        const int log_fd = open(log_str.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDIN_FILENO);
+            if (null_fd > STDERR_FILENO) close(null_fd);
+        }
+        if (log_fd >= 0) {
+            dup2(log_fd, STDOUT_FILENO);
+            dup2(log_fd, STDERR_FILENO);
+            if (log_fd > STDERR_FILENO) close(log_fd);
+        }
+        execv(exe_str.c_str(), argv.data());
         _exit(127);
     }
-    return static_cast<std::uint64_t>(pid);
+    close(pid_pipe[1]);
+    pid_t worker_pid = 0;
+    const ssize_t got = read(pid_pipe[0], &worker_pid, sizeof(worker_pid));
+    close(pid_pipe[0]);
+    int status = 0;
+    while (waitpid(first, &status, 0) < 0 && errno == EINTR) {}
+    if (got != static_cast<ssize_t>(sizeof(worker_pid)) || worker_pid <= 0) {
+        throw std::runtime_error{"failed to launch detached recording worker process"};
+    }
+    return static_cast<std::uint64_t>(worker_pid);
 #endif
 }
 
 OperationResult stop_active_recording(const ActiveRecording& active, std::uint32_t timeout_ms) {
     try {
+        if (!path_strictly_inside(active.stop_file, active.output_directory)) {
+            return fail("refusing to write stop request outside active recording bundle directory");
+        }
+        std::error_code sym_ec;
+        if (std::filesystem::is_symlink(std::filesystem::symlink_status(active.stop_file, sym_ec))) {
+            return fail("refusing to write stop request through symlink");
+        }
         if (!active.stop_file.parent_path().empty()) {
-            std::filesystem::create_directories(active.stop_file.parent_path());
+            ensure_private_dir(active.stop_file.parent_path());
         }
         write_json_file(
             active.stop_file,
@@ -592,17 +854,17 @@ OperationResult stop_active_recording(const ActiveRecording& active, std::uint32
     const auto timeout = std::chrono::milliseconds{timeout_ms == 0 ? 30000 : timeout_ms};
     while (Clock::now() - started <= timeout) {
         if (!std::filesystem::exists(active.state_file)) {
-            return ok("stopped teaching recording " + active.output_directory.string());
+            return ok("stopped teaching recording " + path_to_utf8(active.output_directory));
         }
         if (!process_alive(active.pid)) {
             remove_file_if_exists(active.state_file);
-            return ok("stopped teaching recording " + active.output_directory.string());
+            return ok("stopped teaching recording " + path_to_utf8(active.output_directory));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
     }
     return fail(
         "stop requested but teaching recording did not finalize before timeout; output=" +
-        active.output_directory.string() + " log=" + active.log_file.string());
+        path_to_utf8(active.output_directory) + " log=" + path_to_utf8(active.log_file));
 }
 
 std::optional<std::filesystem::path> copy_media_file(
@@ -613,14 +875,16 @@ std::optional<std::filesystem::path> copy_media_file(
     if (source.empty()) {
         return std::nullopt;
     }
-    if (!std::filesystem::exists(source)) {
-        throw std::runtime_error{"media file does not exist: " + source.string()};
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(source, ec)) {
+        throw std::runtime_error{"media file does not exist or is not a regular file: " + path_to_utf8(source)};
     }
 
     const auto media_directory = session_directory / "media";
-    std::filesystem::create_directories(media_directory);
+    ensure_private_dir(media_directory);
     const auto destination = media_directory / source.filename();
     std::filesystem::copy_file(source, destination, std::filesystem::copy_options::overwrite_existing);
+    restrict_file_mode(destination);
     manifest["media"][manifest_key] = make_relative(session_directory, destination).generic_string();
     return destination;
 }
@@ -636,17 +900,10 @@ void append_event(
     nlohmann::json event,
     std::ofstream& events_file,
     nlohmann::json& event_index,
-    nlohmann::json& timeline,
     std::size_t& index) {
     event["index"] = index;
     events_file << event.dump() << '\n';
-    event_index.push_back(event);
-    timeline["items"].push_back({
-        {"kind", "event"},
-        {"timestampMs", event.value("timestampMs", 0)},
-        {"eventIndex", index},
-        {"type", event.value("type", "")},
-    });
+    event_index.push_back(std::move(event));
     ++index;
 }
 
@@ -933,7 +1190,7 @@ class PollingEventStream {
     PollingEventStream(Clock::time_point start, std::uint32_t interval) {
         std::promise<void> ready;
         auto started = ready.get_future();
-        worker_ = std::thread([this, start, interval, &ready] {
+        worker_ = std::thread([this, start, interval, ready = std::move(ready)]() mutable {
             NativeEventSampler sampler;
             const auto warning = sampler.initialize();
             {
@@ -956,7 +1213,7 @@ class PollingEventStream {
                     }
                     mouse_ = sampler.last_mouse_position();
                 }
-                next += std::chrono::milliseconds(interval);
+                next = std::max(next + std::chrono::milliseconds(interval), Clock::now());
                 while (!stop_ && Clock::now() < next)
                     std::this_thread::sleep_until(std::min(next, Clock::now() + std::chrono::milliseconds(25)));
             }
@@ -997,12 +1254,17 @@ void write_skill_file(
     std::size_t frame_count,
     std::size_t keyframe_count,
     std::size_t event_count) {
-    std::ofstream file{path, std::ios::binary};
-    if (!file) {
-        throw std::runtime_error{"failed to open " + path.string()};
+    std::string clean_title = title.empty() ? "Recorded Kiseki Teaching" : title;
+    for (char& c : clean_title) {
+        if (c == '\r' || c == '\n') c = ' ';
     }
 
-    file << "# " << (title.empty() ? "Recorded Kiseki Teaching" : title) << "\n\n";
+    std::ofstream file{path, std::ios::binary | std::ios::trunc};
+    if (!file) {
+        throw std::runtime_error{"failed to open " + path_to_utf8(path)};
+    }
+
+    file << "# " << clean_title << "\n\n";
     file << "This teaching bundle follows the action-sequence plus keyframe design: do not send a full video to a model when `actions.json`, `timeline.json`, and selected keyframes are enough.\n\n";
     file << "## Inputs\n\n";
     file << "- Manifest: `manifest.json`\n";
@@ -1024,6 +1286,8 @@ void write_skill_file(
     file << "5. Inspect only the keyframes listed in `manifest.json` unless more visual detail is needed from `frames.json`.\n";
     file << "6. Apply `annotations.json` as frame/action-specific guidance.\n";
     file << "7. To turn this recording into a reusable Codex skill, use the repo skill `kiseki-teach-recording` and follow `references/skill-generation.md`; helper scripts validate and scaffold, while the LLM agent performs semantic compilation.\n";
+    file.close();
+    restrict_file_mode(path);
 }
 
 struct FrameRecord {
@@ -1223,25 +1487,36 @@ nlohmann::json extract_video_keyframes(
     }
 
     const auto output_directory = session_directory / "video_keyframes";
-    std::filesystem::create_directories(output_directory);
+    ensure_private_dir(output_directory);
     for (std::size_t index = 0; index < timestamps_ms.size(); ++index) {
         const auto output_path = output_directory / video_keyframe_filename(index);
         const double seconds = static_cast<double>(timestamps_ms[index]) / 1000.0;
         std::ostringstream seconds_stream;
         seconds_stream << std::fixed << std::setprecision(3) << seconds;
-        std::ostringstream command;
-        command << "ffmpeg -hide_banner -loglevel error -y"
-                << " -ss " << shell_quote_arg(seconds_stream.str())
-                << " -i " << shell_quote(video_path)
-                << " -frames:v 1 -q:v 3 "
-                << shell_quote(output_path);
-        const int code = std::system(command.str().c_str());
+        const int code = run_tool_process(
+            "ffmpeg",
+            {
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-ss",
+                seconds_stream.str(),
+                "-i",
+                path_to_utf8(video_path),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                path_to_utf8(output_path),
+            });
         if (code != 0 || !std::filesystem::exists(output_path)) {
             extraction["warnings"].push_back(
                 "ffmpeg could not extract a video keyframe at " + seconds_stream.str() +
                 "s; install ffmpeg or disable extraction with --no-video-keyframes");
             break;
         }
+        restrict_file_mode(output_path);
         extraction["frames"].push_back({
             {"index", index},
             {"timestampMs", timestamps_ms[index]},
@@ -1299,8 +1574,15 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
         return fail("teach record video-keyframe-interval-ms must be greater than zero");
     }
 
+    struct StateCleanupGuard {
+        const std::filesystem::path& state;
+        const std::filesystem::path& output;
+        ~StateCleanupGuard() { cleanup_state_if_current(state, output); }
+    } cleanup_guard{state_file, output_directory};
+
     try {
-        std::filesystem::create_directories(output_directory / "keyframes");
+        ensure_private_dir(output_directory);
+        ensure_private_dir(output_directory / "keyframes");
         remove_file_if_exists(stop_file);
 
         nlohmann::json manifest{
@@ -1339,15 +1621,14 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
 
         write_json_file(output_directory / "annotations.json", empty_annotations());
 
-        std::ofstream events_file{output_directory / "events.jsonl", std::ios::binary};
+        const auto events_path = output_directory / "events.jsonl";
+        std::ofstream events_file{events_path, std::ios::binary | std::ios::trunc};
         if (!events_file) {
             return fail("failed to open events.jsonl");
         }
+        restrict_file_mode(events_path);
 
         nlohmann::json event_index = nlohmann::json::array();
-        nlohmann::json raw_event_timeline{
-            {"items", nlohmann::json::array()},
-        };
         std::vector<FrameRecord> frames;
         std::size_t event_count = 0;
 
@@ -1363,7 +1644,7 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
                           {"type", "recorder_status"},
                           {"level", "warning"},
                           {"message", message}},
-                         events_file, event_index, raw_event_timeline, event_count);
+                         events_file, event_index, event_count);
             fallback = std::make_unique<PollingEventStream>(start, options.event_poll_ms);
         }
         manifest["eventSource"] = fallback ? "state-polling" : stream.source();
@@ -1391,9 +1672,9 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
             const auto timestamp = elapsed_ms(start);
             if (now >= next_event) {
                 for (auto &event : drain_events()) {
-                    append_event(std::move(event), events_file, event_index, raw_event_timeline, event_count);
+                    append_event(std::move(event), events_file, event_index, event_count);
                 }
-                next_event += std::chrono::milliseconds{options.event_poll_ms};
+                next_event = std::max(next_event + std::chrono::milliseconds{options.event_poll_ms}, Clock::now());
             }
 
             if (now >= next_frame) {
@@ -1404,6 +1685,7 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
                 if (!capture.ok) {
                     return fail(capture.error);
                 }
+                restrict_file_mode(frame_path);
                 frames.push_back(FrameRecord{
                     .index = frame_index,
                     .timestamp_ms = timestamp,
@@ -1413,7 +1695,7 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
                     .mouse = frame_mouse,
                     .coordinates = capture.coordinates,
                 });
-                next_frame += std::chrono::milliseconds{options.frame_interval_ms};
+                next_frame = std::max(next_frame + std::chrono::milliseconds{options.frame_interval_ms}, Clock::now());
             }
 
             auto sleep_until = std::min(next_frame, next_event);
@@ -1432,7 +1714,7 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
         stream.stop();
         const auto actual_duration_ms = elapsed_ms(start);
         for (auto &event : drain_events()) {
-            append_event(std::move(event), events_file, event_index, raw_event_timeline, event_count);
+            append_event(std::move(event), events_file, event_index, event_count);
         }
         append_event(
             {
@@ -1443,7 +1725,6 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
             },
             events_file,
             event_index,
-            raw_event_timeline,
             event_count);
         events_file.flush();
 
@@ -1485,15 +1766,15 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
         for (const auto& action : actions_json["actions"]) {
             timeline["items"].push_back({
                 {"kind", "action"},
-                {"timestampMs", action.value("timestampMs", 0)},
-                {"actionIndex", action.value("actionIndex", 0)},
-                {"eventIndex", action.value("index", 0)},
+                {"timestampMs", action.value("timestampMs", std::uint64_t{0})},
+                {"actionIndex", action.value("actionIndex", std::uint64_t{0})},
+                {"eventIndex", action.value("index", std::uint64_t{0})},
                 {"type", action.value("type", "")},
             });
         }
-        std::sort(timeline["items"].begin(), timeline["items"].end(), [](const nlohmann::json& left, const nlohmann::json& right) {
-            const auto left_ts = left.value("timestampMs", 0);
-            const auto right_ts = right.value("timestampMs", 0);
+        std::stable_sort(timeline["items"].begin(), timeline["items"].end(), [](const nlohmann::json& left, const nlohmann::json& right) {
+            const auto left_ts = left.value("timestampMs", std::uint64_t{0});
+            const auto right_ts = right.value("timestampMs", std::uint64_t{0});
             if (left_ts != right_ts) {
                 return left_ts < right_ts;
             }
@@ -1504,7 +1785,7 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
             auto timestamps = selected_video_timestamps(frames, selected, options.video_keyframe_max);
             auto extraction = extract_video_keyframes(*copied_video, output_directory, timestamps);
             const auto extraction_index = output_directory / "video_keyframes" / "index.json";
-            std::filesystem::create_directories(extraction_index.parent_path());
+            ensure_private_dir(extraction_index.parent_path());
             write_json_file(extraction_index, extraction);
             manifest["media"]["videoKeyframes"] = make_relative(output_directory, extraction_index).generic_string();
             if (extraction.contains("warnings")) {
@@ -1533,14 +1814,12 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
             event_count);
 
         remove_file_if_exists(stop_file);
-        cleanup_state_if_current(state_file, output_directory);
 
         return ok(
-            "recorded teaching bundle " + output_directory.string() + " frames=" +
+            "recorded teaching bundle " + path_to_utf8(output_directory) + " frames=" +
             std::to_string(frames.size()) + " keyframes=" + std::to_string(manifest["keyframes"].size()) +
             " actions=" + std::to_string(actions_json["actions"].size()));
     } catch (const std::exception& error) {
-        cleanup_state_if_current(state_file, output_directory);
         return fail(error.what());
     }
 }
@@ -1570,8 +1849,11 @@ OperationResult record_teaching_session(const RecordOptions& options) {
 
         const auto output_directory = absolute_path(options.output_directory.empty() ? default_output_directory() : options.output_directory);
         const auto stop_file = options.stop_file.empty() ? default_stop_file(output_directory) : absolute_path(options.stop_file);
+        if (!path_strictly_inside(stop_file, output_directory)) {
+            return fail("teach record --stop-file must remain inside the recording output directory");
+        }
         const auto log_file = default_log_file(output_directory);
-        std::filesystem::create_directories(output_directory);
+        ensure_private_dir(output_directory);
         remove_file_if_exists(stop_file);
 
         const auto pid = spawn_recording_worker(options, output_directory, absolute_path(state_file), stop_file, log_file);
@@ -1579,10 +1861,10 @@ OperationResult record_teaching_session(const RecordOptions& options) {
         std::this_thread::sleep_for(std::chrono::milliseconds{150});
         if (!process_alive(pid)) {
             remove_file_if_exists(state_file);
-            return fail("teach recording worker exited immediately; log=" + log_file.string());
+            return fail("teach recording worker exited immediately; log=" + path_to_utf8(log_file));
         }
         return ok(
-            "started teaching recording output=" + output_directory.string() + " pid=" + std::to_string(pid) +
+            "started teaching recording output=" + path_to_utf8(output_directory) + " pid=" + std::to_string(pid) +
             "; run `kiseki teach record` again to stop");
     } catch (const std::exception& error) {
         return fail(error.what());
@@ -1635,39 +1917,51 @@ OperationResult transcribe_audio(const TranscribeOptions& options) {
     if (options.model_id.empty()) {
         return fail("teach transcribe requires --model-id");
     }
-    if (!std::filesystem::exists(options.audio_file)) {
-        return fail("audio file does not exist: " + options.audio_file.string());
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(options.audio_file, ec)) {
+        return fail("audio file does not exist or is not a regular file: " + path_to_utf8(options.audio_file));
     }
-    if (!std::filesystem::exists(options.script_path)) {
-        return fail("transcribe helper does not exist: " + options.script_path.string());
+
+    const auto resolved_script = options.script_path.empty() ? default_transcribe_script_path() : options.script_path;
+    if (resolved_script.empty() || !std::filesystem::is_regular_file(resolved_script, ec)) {
+        return fail(
+            "transcribe helper was not found next to the Kiseki installation; pass --script explicitly if using a custom helper");
     }
 
     if (!options.output_path.parent_path().empty()) {
         std::filesystem::create_directories(options.output_path.parent_path());
     }
-    std::ostringstream command;
-    command << shell_quote(default_python())
-            << ' ' << shell_quote(options.script_path)
-            << " --model " << shell_quote(options.model_path)
-            << " --model-id " << shell_quote_arg(options.model_id)
-            << " --download-if-missing"
-            << " --audio " << shell_quote(options.audio_file)
-            << " --output " << shell_quote(options.output_path);
+    std::vector<std::string> args{
+        path_to_utf8(resolved_script),
+        "--model",
+        path_to_utf8(options.model_path),
+        "--model-id",
+        options.model_id,
+        "--download-if-missing",
+        "--audio",
+        path_to_utf8(options.audio_file),
+        "--output",
+        path_to_utf8(options.output_path),
+    };
     if (!options.language.empty()) {
-        command << " --language " << shell_quote_arg(options.language);
+        args.push_back("--language");
+        args.push_back(options.language);
     }
     if (!options.device.empty()) {
-        command << " --device " << shell_quote_arg(options.device);
+        args.push_back("--device");
+        args.push_back(options.device);
     }
     if (!options.compute_type.empty()) {
-        command << " --compute-type " << shell_quote_arg(options.compute_type);
+        args.push_back("--compute-type");
+        args.push_back(options.compute_type);
     }
 
-    const int code = std::system(command.str().c_str());
+    const int code = run_tool_process(default_python().string(), args);
     if (code != 0) {
         return fail("faster-whisper transcription failed with exit code " + std::to_string(code));
     }
-    return ok("transcribed audio to " + options.output_path.string());
+    restrict_file_mode(options.output_path);
+    return ok("transcribed audio to " + path_to_utf8(options.output_path));
 }
 
 }

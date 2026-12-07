@@ -1,9 +1,13 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "core/capabilities/capabilities_model.hpp"
 
 namespace kiseki::webui {
 
@@ -15,7 +19,9 @@ struct ApiResponse {
 
 class ConfigApi {
 public:
-    explicit ConfigApi(std::filesystem::path config_path);
+    using CapabilitiesProvider = std::function<core::capabilities::CapabilityMatrix()>;
+
+    explicit ConfigApi(std::filesystem::path config_path, CapabilitiesProvider capabilities_provider = {});
 
     ApiResponse get_config() const;
     ApiResponse put_config(std::string_view body) const;
@@ -25,6 +31,8 @@ public:
 
 private:
     std::filesystem::path config_path_;
+    CapabilitiesProvider capabilities_provider_;
+    mutable std::mutex mutex_;
 };
 
 }

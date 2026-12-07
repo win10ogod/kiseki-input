@@ -4,6 +4,7 @@
 #include <atomic>
 #include <csignal>
 #include <exception>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -17,6 +18,10 @@ namespace kiseki::platform::input {
 namespace {
 static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> cancelled{false};
+std::mutex cancel_scope_mutex;
+int cancel_scope_depth = 0;
+void (*saved_sigint)(int) = SIG_ERR;
+void (*saved_sigterm)(int) = SIG_ERR;
 void handle_cancel(int) {
     cancelled.store(true, std::memory_order_relaxed);
 }
@@ -103,20 +108,34 @@ bool wait_input_ms(int milliseconds) {
     return wait_until_input(std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds));
 }
 InputCancellationScope::InputCancellationScope() {
-    cancelled.store(false, std::memory_order_relaxed);
-    old_int_ = std::signal(SIGINT, handle_cancel);
-    old_term_ = std::signal(SIGTERM, handle_cancel);
+    std::lock_guard<std::mutex> lock{cancel_scope_mutex};
+    if (cancel_scope_depth == 0) {
+        cancelled.store(false, std::memory_order_relaxed);
+        saved_sigint = std::signal(SIGINT, handle_cancel);
+        saved_sigterm = std::signal(SIGTERM, handle_cancel);
 #ifdef _WIN32
-    SetConsoleCtrlHandler(handle_console_cancel, TRUE);
+        SetConsoleCtrlHandler(handle_console_cancel, TRUE);
 #endif
+    }
+    ++cancel_scope_depth;
+    old_int_ = saved_sigint;
+    old_term_ = saved_sigterm;
 }
 InputCancellationScope::~InputCancellationScope() {
+    std::lock_guard<std::mutex> lock{cancel_scope_mutex};
+    if (cancel_scope_depth > 0) {
+        --cancel_scope_depth;
+    }
+    if (cancel_scope_depth == 0) {
 #ifdef _WIN32
-    SetConsoleCtrlHandler(handle_console_cancel, FALSE);
+        SetConsoleCtrlHandler(handle_console_cancel, FALSE);
 #endif
-    if (old_int_ != SIG_ERR)
-        std::signal(SIGINT, old_int_);
-    if (old_term_ != SIG_ERR)
-        std::signal(SIGTERM, old_term_);
+        if (saved_sigint != SIG_ERR)
+            std::signal(SIGINT, saved_sigint);
+        if (saved_sigterm != SIG_ERR)
+            std::signal(SIGTERM, saved_sigterm);
+        saved_sigint = SIG_ERR;
+        saved_sigterm = SIG_ERR;
+    }
 }
 }

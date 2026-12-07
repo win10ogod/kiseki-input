@@ -30,6 +30,9 @@ std::string utf16_to_utf8(const wchar_t* value) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    SetConsoleOutputCP(CP_UTF8);
+
     std::vector<std::string> args;
     args.reserve(static_cast<std::size_t>(argc > 0 ? argc - 1 : 0));
 

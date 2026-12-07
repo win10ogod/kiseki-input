@@ -21,7 +21,8 @@ struct Io {
 
 struct WebUiLaunchOptions {
     std::string host;
-    std::uint16_t port;
+    std::uint16_t port = 0;
+    bool allow_non_loopback = false;
 };
 
 struct ScreenshotDesktopOptions {

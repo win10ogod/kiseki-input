@@ -28,6 +28,8 @@ def main():
             root = Path(directory).resolve()
             if package.suffix == ".zip":
                 with zipfile.ZipFile(package) as archive:
+                    for info in archive.infolist():
+                        (root / info.filename).resolve().relative_to(root)
                     archive.extractall(root)
             elif package.name.endswith(".tar.gz"):
                 # Generated local release archives, not external input.

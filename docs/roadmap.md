@@ -14,9 +14,24 @@ Windows is the primary live-tested platform today.
 - Target inspection for selected windows and child receiver handles.
 - Global keyboard and mouse input through the configured backend.
 - Direct selected-window input where the selected target accepts the relevant Windows APIs.
-- Optional `IbInputSimulator.dll` integration when the DLL can be built and loaded.
+- Optional `IbInputSimulator.dll` driver-level input backend when built and placed alongside `kiseki.exe` (loaded strictly from the executable directory via `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`, supporting `IbSendInput` for extended buttons including `x1`/`x2`, and falling back explicitly to `SendInput` when absent).
 - Optional CUA Driver provider through `background cua` when `cua-driver` is installed in the interactive desktop session.
 - Operation mode guidance through `modes --json`, separating current-session input, current-session screenshots, background screenshots, isolated background desktops, and CUA target-routed commands.
+
+#### Windows Driver-Level Input Architecture & Ecosystem
+
+Driver-level input on Windows is a core optional capability of Kiseki Input — designed for legitimate automation precision and compatibility where standard high-level messages are insufficient, **never** as a security, privilege, or anti-cheat bypass.
+
+1. **Primary optional backend (active today): `IbInputSimulator.dll`**
+   - Kept as Kiseki's bundled optional Windows driver backend (`AnyDriver`, `SendInput`, `Logitech`, `LogitechGHubNew`, `Razer`, `DD`, `MouClassInputInjection`).
+   - Hardened with process-wide `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)`, exe-adjacent `LoadLibraryExW` loading (preventing CWD/`PATH` DLL hijacking), a thread-safe process-wide singleton lifecycle, and `IbSendInput` routing for `x1`/`x2` mouse buttons.
+2. **Evaluated future optional Windows paths (research & roadmap)**
+   - **Microsoft Virtual HID Framework (`vhf.sys` / UMDF2 + VHF, e.g., `libvirtualhid`, `WinUHid`):** Creates a real virtual HID keyboard/mouse device in Windows without `LLMHF_INJECTED` flags and works cleanly with modern Windows 11 Driver Signature Enforcement once signed. Production deployment requires an EV certificate + Microsoft Partner Center Attestation/WHQL signing (or `testsigning on` in isolated test VMs).
+   - **Signed `uiAccess="true"` + `SendInput` / WinRT `InputInjector`:** Enables interaction with elevated/UIPI-protected windows without kernel drivers, at the cost of requiring trusted code signing + protected install path (`Program Files`) or MSIX restricted capabilities.
+   - **Upstream CUA Driver (`trycua/cua` `v0.73+`):** Uses UIA/`PostMessage`/`PrintWindow` for background targets, `SendInput` + `cua-driver-uia.exe` for foreground UIA, and tracks RFC `#9184` for a signed Indirect Display Driver (`agent_display`) virtual monitor.
+   - **Legacy kernel filter drivers (e.g., Interception):** Not planned as a primary dependency due to high friction under Windows 11 Secure Boot, HVCI (Memory Integrity), and modern EDR policies.
+
+Any future Windows driver backend will follow the same contract as `IbInputSimulator.dll`: explicit opt-in, safe exe-adjacent/signed loading, honest `kiseki capabilities` reporting, and zero hidden fallback.
 
 ### Linux
 
@@ -27,7 +42,7 @@ Linux support currently targets graphical X11 sessions and true-machine validati
 - X11 desktop screenshots, target-window screenshots, and burst screenshots.
 - X11/XTest global input where the active session accepts it.
 - X11 target-window events where the selected target accepts them.
-- Isolated Xvfb background desktops for running, clicking, typing into, and capturing Linux GUI applications on a separate `DISPLAY`.
+- Isolated Xvfb background desktops (`MIT-MAGIC-COOKIE-1` Xauthority authenticated via `Xvfb -auth`, per-UID `0700` state locking, and verified teardown) for running, clicking, typing into, and capturing Linux GUI applications on a separate `DISPLAY`.
 - Optional CUA Driver provider through `background cua`; Cua Driver provides a native Linux backend; validate its reported graphical-session readiness.
 
 Wayland and compositor-restricted sessions need their own backend work. WSL-only results are not treated as Linux desktop proof.
@@ -55,8 +70,8 @@ CUA Driver is the cross-platform optional provider line for background app opera
 
 CUA support is optional and runtime-detected. Installing `cua-driver` should not become a build requirement for Kiseki.
 
-- Preferred command surface: `kiseki background cua ...`.
-- Detect `cua-driver` from `PATH` or `KISEKI_CUA_DRIVER`; platform-specific default install locations are probed where known.
+- Preferred command surface: `kiseki background cua ...` (including `tools`, `describe`, `call`, and `driver -- ...` for immediate access to upstream `v0.73+` features such as `cua-driver mcp`, `delivery_mode`, `get_user_input_events`, and permission modes).
+- Detect `cua-driver` from `PATH` or `KISEKI_CUA_DRIVER`; platform-specific default install locations are probed where known; automatic installation/updates enforce HTTPS-only TLS 1.2+ with private temporary staging and full opt-out controls (`--no-update`, `KISEKI_CUA_AUTO_UPDATE=0`).
 - Windows support requires CUA's installed driver in an interactive desktop session.
 - Linux uses the native Cua Driver backend and needs graphical Linux validation, not WSL-only proof.
 - macOS support still requires Accessibility and Screen Recording permissions.

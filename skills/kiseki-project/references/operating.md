@@ -1,65 +1,107 @@
-# Operating with Kiseki
+# Operating Recipes (Copy-Paste Reference)
 
-Use an executable selected by the skill entrypoint. Run commands from the project root when using repo-relative input files. Set `run_dir` to a new directory for this task, for example `artifacts/live-test/<task-id>`; do not delete an old run to reuse its name.
+Before running commands below, set:
+- `kiseki_exe` = path returned by `inspect_runtime.py --probe`
+- `run_dir="artifacts/live-test/<unique-task-id>"` (`mkdir -p "$run_dir"`; never delete an older run to reuse its name)
 
-## Discover and observe
+---
+
+## Recipe 1: Discover Target & Observe State (Read-Only)
 
 ```bash
+# 1. List windows and pick the exact window ID (prefer ID over ambiguous title substring)
 "$kiseki_exe" target list
+
+# 2. Inspect child receiver handles / geometry when needed
 "$kiseki_exe" target inspect --target-window-id "$target_id"
+
+# 3. Prefer structured UI tree over screenshots for buttons/inputs/text
 "$kiseki_exe" observe ui --target-window-id "$target_id" --provider auto
-```
 
-Set `target_id` from current discovery output. Prefer IDs over broad title substrings when more than one window matches. Native target IDs, child receiver IDs, and CUA IDs are different namespaces; discover IDs in the family that uses them.
-
-`observe ui` is structural data, not OCR. Read its `source` and any `fallbackReason`. Explicit `uia` or `ax` requests must not be silently replaced. If a limited observation omits the relevant control, expand the requested depth/elements or inspect the appropriate subtree rather than treating the control as absent. For canvas or rendered visual state, take a screenshot.
-
-```bash
+# 4. Take a screenshot ONLY when you need pixels, canvas, or visual verification
 "$kiseki_exe" screenshot window --target-window-id "$target_id" --output "$run_dir/before.png" --json
 ```
 
-For background actions replace this with the matching capture in the mode table. Inspect the image and metadata before deriving click coordinates. The output extension selects PNG or BMP; both keep the captured dimensions.
+Rules:
+- Read `source` and `fallbackReason` from `observe ui`. Never silently replace an explicit `--provider uia` or `--provider ax` request.
+- If a control is missing from a truncated tree, increase `--max-depth` / `--max-elements` instead of assuming it does not exist.
+- Output extension picks `.png` or `.bmp`. Both preserve captured pixel dimensions.
 
-## Keyboard, text, and precision
+---
 
-Use `input text --file` for literal UTF-8 content, especially text containing shell metacharacters. Use `input key` / `combo` for physical keys. Ordinary current-session commands need correct foreground focus; target selection on a screenshot does not redirect subsequent `input` commands.
+## Recipe 2: Current-Session Input (`input ...`)
 
-Keep chords, raw down/up, paths, and mixed input in one `input sequence` invocation when they depend on held state. The executor releases what it acquired on normal completion, failure, or cancellation, preserving borrowed modifiers. A raw down sent as a standalone invocation intentionally remains held until an up.
-
-Create a sequence JSON or path file with the actual target coordinates and requested timings, then:
+Use when foreground control is allowed. `screenshot window` does **not** focus the target — confirm foreground focus before typing.
 
 ```bash
+# Literal UTF-8 text (always prefer --file if text contains quotes, spaces, or shell characters)
+"$kiseki_exe" input text --file "$run_dir/payload.txt"
+
+# Physical key or shortcut
+"$kiseki_exe" input key --key enter
+"$kiseki_exe" input combo --keys ctrl+s
+
+# Multi-step held keys, chords, wheel, or timed mouse paths (always validate first!)
 "$kiseki_exe" macro validate --file "$run_dir/sequence.json"
 "$kiseki_exe" input sequence --file "$run_dir/sequence.json"
 ```
 
-The sequence's referenced file paths are resolved from the process working directory, not the JSON file's directory. The [native input guide](../../../docs/native-input.md) is the schema source: `action`, `holdMs`, `atMs`, click count/interval, button/modifiers, wheel axes, and timed `x y time_ms` path points. Do not replace a precise path with a sparse sample or add blanket sleeps to hide delivery failures.
+Rules:
+- Keep held-key/held-button actions in **one** `input sequence` call so Kiseki automatically releases everything on completion, error, or cancellation.
+- A standalone `down` command stays held until you send the matching `up`.
+- Paths inside `sequence.json` resolve from the process working directory (run from repo root).
+- Full schema (`action`, `holdMs`, `atMs`, `x y time_ms`, wheel units): [native input guide](../../../docs/native-input.md). Do not thin paths or add blanket sleeps to mask failures.
 
-macOS screenshot metadata supplies origin and pixels-per-unit. Convert pixels with `screen = origin + pixel / scale`; a Retina image may be twice the point dimensions. Windows window captures cover the visible frame and report `coordinates.clientArea` in image pixels; selected-window actions use client coordinates. Convert through the reported client origin; do not use a title-bar pixel as a client coordinate.
+---
 
-## Selected-window and CUA actions
+## Recipe 3: Selected-Window Background (`background window ...`)
 
-For native selected-window input, use the inspected receiver and a sequence when a button stays down across steps. The sequence retains its acquired target/receiver through title changes and cleanup. Rediscover after explicit release if the next task targets a different window.
-
-For CUA:
+Works only for targets that accept normal Win32/X11 window messages. Always verify with `background window screenshot`.
 
 ```bash
-"$kiseki_exe" background cua status
-"$kiseki_exe" background cua windows
+"$kiseki_exe" target inspect --target-window-id "$target_id"
+"$kiseki_exe" background window screenshot --target-window-id "$target_id" --output "$run_dir/bg-before.png" --json
+"$kiseki_exe" background window text --target-window-id "$target_id" --text "hello"
+"$kiseki_exe" background window screenshot --target-window-id "$target_id" --output "$run_dir/bg-after.png" --json
 ```
 
-Use the returned PID/window IDs with `state`, `screenshot`, and the requested action. `state` without `--output` is structural inspection; `state --output` also captures. Use current help for provider options. Status inspection does not require launching a new app or enabling feedback. CUA feedback is an overlay, not the real system pointer. Verify actual delivery and cursor/focus behavior when these are part of the request.
+---
 
-## Recover from an observed failure
+## Recipe 4: Linux Isolated Xvfb Desktop (`background desktop ...`)
 
-| Observation | Useful next action |
+Runs apps on a private Xauthority-authenticated `DISPLAY` without touching the user's real desktop.
+
+```bash
+"$kiseki_exe" background desktop status --display :99 --json
+"$kiseki_exe" background desktop start --display :99
+"$kiseki_exe" background desktop launch --display :99 --command "xeyes"
+"$kiseki_exe" background desktop screenshot --display :99 --output "$run_dir/xvfb.png"
+# Stop only if this task started :99 and the user didn't ask to keep it running:
+"$kiseki_exe" background desktop stop --display :99
+```
+
+---
+
+## Coordinate Cheat Sheet (Do Not Guess!)
+
+| Mode / Platform | Coordinate Formula | Common Mistake to Avoid |
+| --- | --- | --- |
+| **Windows `input ...`** | Virtual-screen pixels from `--json` `coordinates` (`origin + pixel`) | Do not use window-local pixels as screen coordinates |
+| **Windows `background window ...`** | Client area pixels: subtract `coordinates.clientArea.x / y` from window screenshot pixels | Do not click title-bar pixels as client coordinates |
+| **macOS `input ...`** | `screen = origin + pixel / scale` (Retina screenshots are often 2× points) | Do not feed raw Retina pixels without dividing by `scale` |
+| **CUA `background cua ...`** | Prefer `element_token`; for `x/y`, use latest screenshot pixels (`ratio = screenshot_width / window_bounds.width`) | Never trust `screenshot_scale` after image downscaling; see [CUA recipe](cua.md) |
+
+---
+
+## Error → Exact Next Action
+
+| Observed problem | Exact next step (Do NOT improvise) |
 | --- | --- |
-| Title is ambiguous or target vanished | List/inspect targets again; select the matching existing app by identity and state |
-| Command succeeded but app state did not change | Check correct target/focus, input family, coordinate transform, enabled control/tool, then target acceptance |
-| Text appeared in the terminal | Stop sending input; inspect the foreground window and restore the intended target |
-| App opens/saves asynchronously | Observe its readiness or completion state before the next dependent action; keep the user's timeout/timing constraints |
-| macOS permission error from SSH | Inspect the actual launch context; use the authorized GUI Terminal/app when required; prompt/open settings only for an observed missing grant |
-| Linux screenshot/input fails | Check actual session type, DISPLAY/XAUTHORITY or portal error; an absent SSH DISPLAY is not proof of no desktop |
-| Recorder stop times out | Use the teaching control helper to inspect/wait for the same run; never blindly toggle another recording |
-
-If uncertainty remains after an action, verify whether it partially succeeded before retrying. Do not repeat text entry, saves, or other non-idempotent actions merely because a command timed out.
+| Window title matches multiple windows or vanished | Run `target list`, pick the exact `--target-window-id` |
+| Command exited 0, but app state did not change | Check in order: (1) target/focus, (2) coordinate transform, (3) control enabled/selected, (4) whether app accepts this backend |
+| Text typed into the terminal instead of the app | **STOP typing.** Inspect foreground window, focus target app, check whether partial text landed in terminal |
+| App is still loading or saving asynchronously | Poll `observe ui` or matching screenshot until ready; keep user timeout constraints |
+| macOS permission denied from SSH | Check `permissions macos screen-recording --json` / `accessibility --json`; rerun from authorized GUI Terminal/app |
+| Linux screenshot/input fails | Check `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, or portal error; missing SSH `DISPLAY` does not mean no desktop exists |
+| `teach record` stop timed out | Use `recording_control.py status/stop`; **NEVER** run `teach record` again |
+| Command timed out on text/save/click | **Inspect state first** to see if it already took effect; NEVER blindly repeat non-idempotent actions |

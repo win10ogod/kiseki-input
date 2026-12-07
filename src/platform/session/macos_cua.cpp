@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <memory>
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +26,8 @@
 #ifdef _WIN32
 #include <io.h>
 #else
-#include <sys/wait.h>
+#include <cerrno>
+#include <cstring>
 #include <unistd.h>
 #endif
 
@@ -104,10 +106,19 @@ std::filesystem::path find_on_path(const std::string& name) {
     std::istringstream stream{raw_path};
     std::string segment;
     while (std::getline(stream, segment, path_separator())) {
-        if (segment.empty()) {
-            segment = ".";
+#ifdef _WIN32
+        if (segment.size() >= 2 && segment.front() == '"' && segment.back() == '"') {
+            segment = segment.substr(1, segment.size() - 2);
         }
-        const auto candidate = kiseki::core::path_from_utf8(segment) / name;
+#endif
+        if (segment.empty()) {
+            continue;
+        }
+        const auto dir = kiseki::core::path_from_utf8(segment);
+        if (!dir.is_absolute()) {
+            continue;
+        }
+        const auto candidate = dir / name;
         if (executable_file(candidate)) {
             return candidate;
         }
@@ -117,13 +128,11 @@ std::filesystem::path find_on_path(const std::string& name) {
 
 std::filesystem::path cua_driver_binary() {
     if (const auto override_path = detail::environment_text("KISEKI_CUA_DRIVER"); !override_path.empty()) {
-        return executable_file(kiseki::core::path_from_utf8(override_path)) ? resolved(kiseki::core::path_from_utf8(override_path)) : std::filesystem::path{};
+        const auto override_file = kiseki::core::path_from_utf8(override_path);
+        return executable_file(override_file) ? resolved(override_file) : std::filesystem::path{};
     }
 #ifdef _WIN32
     if (const auto path = find_on_path("cua-driver.exe"); !path.empty()) {
-        return path;
-    }
-    if (const auto path = find_on_path("cua-driver"); !path.empty()) {
         return path;
     }
     if (const auto local_app_data = detail::environment_text("LOCALAPPDATA"); !local_app_data.empty()) {
@@ -143,7 +152,7 @@ std::filesystem::path cua_driver_binary() {
         return app_binary;
     }
 #else
-    if (const auto home = detail::environment_text("HOME"); !home.empty()) {
+    if (const auto home = detail::environment_text("HOME"); !home.empty() && home.front() == '/') {
         const auto local_binary = kiseki::core::path_from_utf8(home) / ".local" / "bin" / "cua-driver";
         if (executable_file(local_binary)) {
             return resolved(local_binary);
@@ -152,6 +161,23 @@ std::filesystem::path cua_driver_binary() {
 #endif
 #endif
     return {};
+}
+
+bool valid_cua_tool_name(const std::string& tool) {
+    if (tool.empty() || tool.front() == '-') {
+        return false;
+    }
+    return std::all_of(tool.begin(), tool.end(), [](char c) {
+        const auto byte = static_cast<unsigned char>(c);
+        return std::isalnum(byte) || c == '_' || c == '-' || c == '.' || c == ':';
+    });
+}
+
+std::string lower_ascii_copy(std::string text) {
+    for (char& c : text) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return text;
 }
 
 // "jpeg" for .jpg/.jpeg names, "png" for .png, "" otherwise.
@@ -176,23 +202,69 @@ struct CaptureOutput {
     std::filesystem::path target, directory, staged;
     std::string format; // when "jpeg", the new file must carry a JPEG signature
     explicit CaptureOutput(const std::filesystem::path& output, std::string image_format = "")
-        : target(std::filesystem::weakly_canonical(std::filesystem::absolute(output))), format(std::move(image_format)) {
-        std::filesystem::create_directories(target.parent_path());
+        : format(std::move(image_format)) {
+        if (output.empty() || output.filename().empty()) {
+            throw std::runtime_error("CUA screenshot output path must include a filename");
+        }
+        const auto absolute_output = std::filesystem::absolute(output).lexically_normal();
+        std::error_code sym_ec;
+        const auto sym = std::filesystem::symlink_status(absolute_output, sym_ec);
+        if (!sym_ec && std::filesystem::is_symlink(sym)) {
+            throw std::runtime_error("refusing to write CUA screenshot through symlink: " + detail::path_text(absolute_output));
+        }
+        const auto parent = absolute_output.parent_path();
+        if (parent.empty()) {
+            throw std::runtime_error("CUA screenshot output path has no parent directory");
+        }
+        std::filesystem::create_directories(parent);
+        std::error_code canon_ec;
+        const auto canonical_parent = std::filesystem::weakly_canonical(parent, canon_ec);
+        target = (canon_ec ? parent : canonical_parent) / absolute_output.filename();
+        const auto final_sym = std::filesystem::symlink_status(target, sym_ec);
+        if (!sym_ec && std::filesystem::is_symlink(final_sym)) {
+            throw std::runtime_error("refusing to write CUA screenshot through symlink: " + detail::path_text(target));
+        }
+#ifdef _WIN32
         static std::atomic<unsigned long long> counter{0};
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        do {
+        for (int attempt = 0; attempt < 64; ++attempt) {
             directory = target.parent_path() / (".kiseki-cua-capture-" + std::to_string(stamp) + "-" + std::to_string(counter++));
-        } while (!std::filesystem::create_directory(directory));
+            std::error_code ec;
+            if (std::filesystem::create_directory(directory, ec) && !ec) {
+                staged = directory / target.filename();
+                return;
+            }
+        }
+        throw std::runtime_error("cannot allocate staging directory for CUA screenshot");
+#else
+        auto tmpl = (target.parent_path() / ".kiseki-cua-capture-XXXXXX").string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char* created = mkdtemp(buf.data());
+        if (created == nullptr) {
+            throw std::runtime_error(std::string("cannot create private CUA capture staging directory: ") + std::strerror(errno));
+        }
+        directory = created;
         staged = directory / target.filename();
+#endif
     }
     ~CaptureOutput() { std::error_code error; std::filesystem::remove_all(directory, error); }
     void validate() const {
-        if (!std::filesystem::is_regular_file(staged) || std::filesystem::file_size(staged) == 0)
+        std::error_code ec;
+        const auto sym = std::filesystem::symlink_status(staged, ec);
+        if (ec || std::filesystem::is_symlink(sym) || !std::filesystem::is_regular_file(sym) ||
+            std::filesystem::file_size(staged, ec) == 0 || ec) {
             throw std::runtime_error("CUA returned without writing a new screenshot: " + detail::path_text(target));
+        }
         if (!image_signature(staged, format))
             throw std::runtime_error("CUA wrote an image that is not " + format + "; nothing was written to " + detail::path_text(target));
     }
     void finish() {
+        std::error_code ec;
+        const auto sym = std::filesystem::symlink_status(target, ec);
+        if (!ec && std::filesystem::is_symlink(sym)) {
+            throw std::runtime_error("refusing to replace symlink CUA screenshot: " + detail::path_text(target));
+        }
         std::filesystem::rename(staged, target);
     }
     static std::string normalized_path(const std::filesystem::path& path) {
@@ -207,8 +279,20 @@ struct CaptureOutput {
         return text;
     }
     void fix_paths(nlohmann::json& value) const {
-        if (value.is_string() && value.get_ref<const std::string&>().ends_with(detail::path_text(staged.filename())) && normalized_path(kiseki::core::path_from_utf8(value.get<std::string>())) == normalized_path(staged)) value = detail::path_text(target);
-        else if (value.is_structured()) for (auto& child : value) fix_paths(child);
+        if (value.is_string()) {
+            const auto& raw = value.get_ref<const std::string&>();
+            const auto leaf = detail::path_text(staged.filename());
+#ifdef _WIN32
+            const bool ends_match = lower_ascii_copy(raw).ends_with(lower_ascii_copy(leaf));
+#else
+            const bool ends_match = raw.ends_with(leaf);
+#endif
+            if (ends_match && normalized_path(kiseki::core::path_from_utf8(raw)) == normalized_path(staged)) {
+                value = detail::path_text(target);
+            }
+        } else if (value.is_structured()) {
+            for (auto& child : value) fix_paths(child);
+        }
     }
 };
 
@@ -265,6 +349,9 @@ OperationResult run_cua_tool_once(
     const nlohmann::json& arguments,
     const std::filesystem::path& screenshot_output = {},
     const std::string& image_format = "") {
+    if (!valid_cua_tool_name(tool)) {
+        return fail("invalid CUA tool name: must be non-empty and not start with '-'");
+    }
     const auto binary = cua_driver_binary();
     if (binary.empty()) {
         return fail("cua-driver was not found. Run kiseki background cua setup; an explicit KISEKI_CUA_DRIVER must point to an executable");
@@ -272,7 +359,9 @@ OperationResult run_cua_tool_once(
     try {
         auto tool_arguments = arguments;
         std::vector<std::unique_ptr<CaptureOutput>> captures;
-        const bool argument_capture = arguments.contains("screenshot_out_file") && arguments["screenshot_out_file"].is_string();
+        const bool argument_capture = arguments.contains("screenshot_out_file") &&
+            arguments["screenshot_out_file"].is_string() &&
+            !arguments["screenshot_out_file"].get_ref<const std::string&>().empty();
         if (argument_capture) {
             captures.push_back(std::make_unique<CaptureOutput>(kiseki::core::path_from_utf8(arguments["screenshot_out_file"].get<std::string>()), image_format));
             tool_arguments["screenshot_out_file"] = detail::path_text(captures.back()->staged);
@@ -285,7 +374,7 @@ OperationResult run_cua_tool_once(
         }
         if (const auto socket = detail::environment_text("KISEKI_CUA_SOCKET"); !socket.empty()) command.insert(command.end(), {"--socket", socket});
         auto result = detail::run_process(command, tool_arguments.dump());
-        const auto payload = nlohmann::json::parse(result.output, nullptr, false);
+        auto payload = nlohmann::json::parse(result.output, nullptr, false);
         if (result.code != 0 || refused_result(payload)) {
             const auto text = result.error + result.output;
             return OperationResult{.ok = false, .code = result.code != 0 ? result.code : 2, .message = result.output, .error = text + failure_hint(text, tool)};
@@ -294,10 +383,9 @@ OperationResult run_cua_tool_once(
             // Validate every requested output before replacing any prior file.
             for (const auto& capture : captures) capture->validate();
             for (const auto& capture : captures) capture->finish();
-            auto parsed = nlohmann::json::parse(result.output, nullptr, false);
-            if (!parsed.is_discarded()) {
-                for (const auto& capture : captures) capture->fix_paths(parsed);
-                result.output = parsed.dump(2);
+            if (!payload.is_discarded()) {
+                for (const auto& capture : captures) capture->fix_paths(payload);
+                result.output = payload.dump(2);
             }
         }
         return OperationResult{.ok = true, .code = 0, .message = result.output, .error = result.error};
@@ -722,6 +810,9 @@ OperationResult macos_cua_click(const MacCuaClickOptions& options) {
     add_window_id(arguments, options.window_id, options.has_window_id);
     if (!token.empty()) arguments["element_token"] = token;
     if (options.has_xy) {
+        if (!std::isfinite(options.x) || !std::isfinite(options.y)) {
+            return fail("background cua click coordinates must be finite numbers");
+        }
         arguments["x"] = options.x;
         arguments["y"] = options.y;
     }
@@ -743,6 +834,9 @@ OperationResult macos_cua_click(const MacCuaClickOptions& options) {
 OperationResult macos_cua_type_text(const MacCuaTextOptions& options) {
     if (options.pid <= 0 || options.text.empty()) {
         return fail("background cua text requires positive --pid and non-empty --text or --file");
+    }
+    if (options.delay_ms && *options.delay_ms < 0) {
+        return fail("background cua text --delay-ms must be non-negative");
     }
     std::string token;
     try {
@@ -802,6 +896,16 @@ OperationResult macos_cua_hotkey(const MacCuaHotkeyOptions& options) {
 OperationResult macos_cua_drag(const MacCuaDragOptions& options) {
     if (options.pid <= 0) {
         return fail("background cua drag requires positive --pid");
+    }
+    if (!std::isfinite(options.from_x) || !std::isfinite(options.from_y) ||
+        !std::isfinite(options.to_x) || !std::isfinite(options.to_y)) {
+        return fail("background cua drag coordinates must be finite numbers");
+    }
+    if (options.duration_ms < 0) {
+        return fail("background cua drag --duration-ms must be non-negative");
+    }
+    if (options.steps < 1) {
+        return fail("background cua drag --steps must be at least 1");
     }
     nlohmann::json arguments = {
         {"pid", options.pid},
@@ -1036,7 +1140,7 @@ OperationResult macos_cua_feedback_style(const MacCuaFeedbackStyleOptions& optio
         arguments["bloom_color"] = options.bloom_color;
     }
     if (options.has_image_path) {
-        arguments["image_path"] = options.image_path.empty() ? "" : options.image_path.string();
+        arguments["image_path"] = options.image_path.empty() ? "" : detail::path_text(options.image_path);
     }
     if (arguments.size() == 1) {
         return fail("background cua feedback style requires --reset or at least one style option");

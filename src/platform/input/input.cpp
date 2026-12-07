@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <limits>
 #include <memory>
@@ -144,14 +146,46 @@ using IbSendInitFn = unsigned long(__stdcall *)(unsigned long, unsigned long, vo
 using IbSendDestroyFn = void(__stdcall *)();
 using IbSendInputFn = UINT(WINAPI *)(UINT, LPINPUT, int);
 
-// Loads IbInputSimulator.dll and routes every event through API 1 (IbSendInput), which
-// accepts full INPUT arrays. This reaches the same per-driver translation the system
-// backend's INPUT construction feeds, so HWHEEL, X buttons, extended keys, and batched
-// combos go through one path instead of the narrower API-3 helpers.
+std::filesystem::path executable_adjacent_dll(const wchar_t* filename) {
+    std::wstring buffer(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (length == 0) {
+            return {};
+        }
+        if (length < buffer.size() - 1) {
+            buffer.resize(length);
+            break;
+        }
+        if (buffer.size() >= 32768) {
+            return {};
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+    return std::filesystem::path{buffer}.parent_path() / filename;
+}
+
+// Loads IbInputSimulator.dll strictly from the executable's own directory and routes
+// every event through API 1 (IbSendInput), which accepts full INPUT arrays. This reaches
+// the same per-driver translation the system backend's INPUT construction feeds, so
+// HWHEEL, X buttons, extended keys, and batched combos go through one path.
 class IbInputSimulator {
 public:
     IbInputSimulator() {
-        dll_ = LoadLibraryW(L"IbInputSimulator.dll");
+        // Strictly load IbInputSimulator.dll from the executable's own directory
+        // using safe search flags to prevent CWD / PATH DLL search-order hijacking.
+        const auto dll_path = executable_adjacent_dll(L"IbInputSimulator.dll");
+        if (dll_path.empty()) {
+            return;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(dll_path, ec)) {
+            return;
+        }
+        dll_ = LoadLibraryExW(
+            dll_path.c_str(),
+            nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (dll_ == nullptr) {
             load_error_ = "IbInputSimulator.dll is not next to the executable";
             return;
@@ -169,26 +203,63 @@ public:
         }
     }
 
+    IbInputSimulator(const IbInputSimulator&) = delete;
+    IbInputSimulator& operator=(const IbInputSimulator&) = delete;
+    IbInputSimulator(IbInputSimulator&&) = delete;
+    IbInputSimulator& operator=(IbInputSimulator&&) = delete;
+
     ~IbInputSimulator() {
-        destroy();
-        if (dll_ != nullptr)
+        std::lock_guard<std::mutex> lock{mutex_};
+        if (initialized_ && destroy_ != nullptr) {
+            destroy_();
+            initialized_ = false;
+        }
+        if (dll_ != nullptr) {
             FreeLibrary(dll_);
+            dll_ = nullptr;
+        }
     }
 
-    bool loaded() const { return dll_ != nullptr; }
+    bool loaded() const {
+        std::lock_guard<std::mutex> lock{mutex_};
+        return dll_ != nullptr;
+    }
     const std::string &load_error() const { return load_error_; }
 
     // Initializes a specific IbInputSimulator Send::SendType. DD takes a DLL path (wide
     // string); MouClassInputInjection takes a process id passed by value.
     int init(driver::Type type, const std::string &argument) {
-        destroy();
+        std::lock_guard<std::mutex> lock{mutex_};
+        if (initialized_ && destroy_ != nullptr) {
+            destroy_();
+        }
+        initialized_ = false;
+        if (init_ == nullptr) {
+            return -1;
+        }
         void *arg = nullptr;
         std::wstring wide_argument;
         if (type == driver::Type::dd && !argument.empty()) {
-            wide_argument.assign(argument.begin(), argument.end());
+            const int needed = MultiByteToWideChar(
+                CP_UTF8, MB_ERR_INVALID_CHARS, argument.data(), static_cast<int>(argument.size()), nullptr, 0);
+            if (needed <= 0) {
+                return -1;
+            }
+            wide_argument.resize(static_cast<std::size_t>(needed));
+            MultiByteToWideChar(
+                CP_UTF8, MB_ERR_INVALID_CHARS, argument.data(), static_cast<int>(argument.size()), wide_argument.data(), needed);
             arg = wide_argument.data();
         } else if (type == driver::Type::mouclass && !argument.empty()) {
-            arg = reinterpret_cast<void *>(static_cast<std::uintptr_t>(std::stoull(argument)));
+            try {
+                std::size_t consumed = 0;
+                const auto pid = std::stoull(argument, &consumed, 10);
+                if (consumed != argument.size()) {
+                    return -1;
+                }
+                arg = reinterpret_cast<void *>(static_cast<std::uintptr_t>(pid));
+            } catch (...) {
+                return -1;
+            }
         }
         const int code = static_cast<int>(init_(driver::ib_send_type(type), 0, arg));
         initialized_ = code == 0;
@@ -196,19 +267,25 @@ public:
     }
 
     void destroy() {
+        std::lock_guard<std::mutex> lock{mutex_};
         if (initialized_ && destroy_ != nullptr)
             destroy_();
         initialized_ = false;
     }
 
-    bool initialized() const { return initialized_; }
+    bool initialized() const {
+        std::lock_guard<std::mutex> lock{mutex_};
+        return initialized_;
+    }
 
     bool send(const INPUT *inputs, UINT count) const {
+        std::lock_guard<std::mutex> lock{mutex_};
         return initialized_ && send_input_ != nullptr &&
                send_input_(count, const_cast<LPINPUT>(inputs), sizeof(INPUT)) == count;
     }
 
 private:
+    mutable std::mutex mutex_;
     HMODULE dll_ = nullptr;
     IbSendInitFn init_ = nullptr;
     IbSendDestroyFn destroy_ = nullptr;
@@ -309,7 +386,7 @@ unsigned short virtual_key_for_name(const std::string& key) {
         return VK_DECIMAL;
     if (name.size() == 7 && name.starts_with("numpad") && std::isdigit(static_cast<unsigned char>(name[6])))
         return VK_NUMPAD0 + name[6] - '0';
-    if (name.size() >= 2 && name[0] == 'f') {
+    if (name.size() >= 2 && name.size() <= 3 && name[0] == 'f') {
         if (!std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return std::isdigit(c); }))
             return 0;
         const int number = std::atoi(name.c_str() + 1);
@@ -600,9 +677,14 @@ class MacInputState {
     OperationResult synchronize() {
         if (!source)
             return ok("");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (!reconcile()) {
             if (!AXIsProcessTrusted())
                 return fail("macOS Accessibility permission was lost while input events were pending");
+            if (input_cancelled())
+                return fail("input cancelled while waiting for macOS WindowServer synchronization");
+            if (std::chrono::steady_clock::now() >= deadline)
+                return fail("timed out waiting for macOS WindowServer to acknowledge submitted input events");
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         return ok("");
@@ -758,7 +840,7 @@ std::optional<MacKey> mac_key_for_name(const std::string& key) {
     if (name == "cmd" || name == "command" || name == "win" || name == "super" || name == "meta") {
         return MacKey{55, kCGEventFlagMaskCommand, true};
     }
-    if (name.size() >= 2 && name[0] == 'f') {
+    if (name.size() >= 2 && name.size() <= 3 && name[0] == 'f') {
         if (!std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return std::isdigit(c); }))
             return std::nullopt;
         const int number = std::atoi(name.c_str() + 1);
@@ -840,9 +922,7 @@ OperationResult send_text_with_cgevent(const std::string& text) {
         CGEventKeyboardSetUnicodeString(down, chunk, characters.data() + offset);
         CGEventKeyboardSetUnicodeString(up, chunk, characters.data() + offset);
         mac_state().post(down);
-        mac_state().key_posted(0, true);
         mac_state().post(up);
-        mac_state().key_posted(0, false);
         CFRelease(down);
         CFRelease(up);
         if (!wait_input_ms(1)) return fail("input cancelled");
@@ -965,7 +1045,7 @@ KeySym keysym_for_name(const std::string& key) {
         return it->second;
     if (name.size() == 7 && name.starts_with("numpad") && std::isdigit(static_cast<unsigned char>(name[6])))
         return XK_KP_0 + name[6] - '0';
-    if (name.size() >= 2 && name[0] == 'f') {
+    if (name.size() >= 2 && name.size() <= 3 && name[0] == 'f') {
         if (!std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return std::isdigit(c); }))
             return NoSymbol;
         const int number = std::atoi(name.c_str() + 1);
@@ -992,10 +1072,43 @@ OperationResult with_display(const auto& callback) {
     return result;
 }
 
+std::mutex& x11_error_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+int g_input_x11_error_code = 0;
+
+int handle_input_x11_error(Display*, XErrorEvent* event) {
+    g_input_x11_error_code = event ? event->error_code : 1;
+    return 0;
+}
+
+std::optional<Window> parse_x11_window_id(const std::string& id) {
+    if (id.empty() || id[0] == '-' || id[0] == '+' || std::isspace(static_cast<unsigned char>(id[0]))) {
+        return std::nullopt;
+    }
+    try {
+        std::size_t consumed = 0;
+        const unsigned long long value = std::stoull(id, &consumed, 0);
+        if (consumed != id.size() || value > std::numeric_limits<std::uint32_t>::max()) {
+            return std::nullopt;
+        }
+        return static_cast<Window>(value);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 OperationResult with_target_window(const kiseki::platform::target::TargetQuery& query, const auto& callback) {
     const auto resolved = kiseki::platform::target::resolve_window(query);
     if (!resolved.ok) {
         return fail(resolved.error);
+    }
+
+    const auto parsed_window = parse_x11_window_id(resolved.window.id);
+    if (!parsed_window) {
+        return fail("resolved target window id is invalid");
     }
 
     Display* display = XOpenDisplay(nullptr);
@@ -1003,10 +1116,17 @@ OperationResult with_target_window(const kiseki::platform::target::TargetQuery& 
         return fail("XOpenDisplay failed; DISPLAY is not available");
     }
 
-    const Window window = static_cast<Window>(std::stoull(resolved.window.id, nullptr, 0));
-    const auto result = callback(display, window);
-    XFlush(display);
+    std::lock_guard<std::mutex> error_lock{x11_error_mutex()};
+    g_input_x11_error_code = 0;
+    auto* previous_handler = XSetErrorHandler(handle_input_x11_error);
+    const auto result = callback(display, *parsed_window);
+    XSync(display, False);
+    const int x11_error = g_input_x11_error_code;
+    XSetErrorHandler(previous_handler);
     XCloseDisplay(display);
+    if (result.ok && x11_error != 0) {
+        return fail("X11 rejected target window operation (error code " + std::to_string(x11_error) + ")");
+    }
     return result;
 }
 
@@ -1105,6 +1225,8 @@ std::string unsupported_x11_text_byte(unsigned char c) {
 OperationResult send_text_with_xtest(std::string_view text) {
     return with_display([&](Display* display, const XTestApi& xtest) {
         const KeyCode shift = XKeysymToKeycode(display, XK_Shift_L);
+        std::vector<std::pair<KeyCode, bool>> sequence;
+        sequence.reserve(text.size());
         for (const unsigned char c : text) {
             const X11TextKey key = x11_text_key_for_char(c);
             if (key.keysym == NoSymbol) {
@@ -1114,15 +1236,19 @@ OperationResult send_text_with_xtest(std::string_view text) {
             if (code == 0 || (key.shift && shift == 0)) {
                 return fail(unsupported_x11_text_byte(c));
             }
-            if (key.shift) {
-                xtest.fake_key(display, shift, True, CurrentTime);
+            sequence.emplace_back(code, key.shift);
+        }
+        for (const auto [code, needs_shift] : sequence) {
+            if (needs_shift && !xtest.fake_key(display, shift, True, CurrentTime)) {
+                return fail("XTest shift press failed");
             }
-            xtest.fake_key(display, code, True, CurrentTime);
-            xtest.fake_key(display, code, False, CurrentTime);
-            if (key.shift) {
-                xtest.fake_key(display, shift, False, CurrentTime);
-            }
+            const bool down_ok = xtest.fake_key(display, code, True, CurrentTime) != 0;
+            const bool up_ok = down_ok && xtest.fake_key(display, code, False, CurrentTime) != 0;
+            const bool shift_up_ok = !needs_shift || xtest.fake_key(display, shift, False, CurrentTime) != 0;
             XSync(display, False);
+            if (!down_ok || !up_ok || !shift_up_ok) {
+                return fail("XTest text key event failed");
+            }
             if (!wait_input_ms(1)) return fail("input cancelled");
         }
         return ok("text input sent");
@@ -1162,13 +1288,16 @@ OperationResult send_background_text_key_x11(Display* display, Window window, un
     if (key.shift && !send_background_key_event_x11(display, window, shift, KeyPress, 0)) {
         return fail("XSendEvent shift press failed");
     }
-    if (!send_background_key_event_x11(display, window, keycode, KeyPress, key.shift ? ShiftMask : 0)) {
+    const bool down_ok = send_background_key_event_x11(display, window, keycode, KeyPress, key.shift ? ShiftMask : 0);
+    const bool up_ok = down_ok && send_background_key_event_x11(display, window, keycode, KeyRelease, key.shift ? ShiftMask : 0);
+    const bool shift_up_ok = !key.shift || send_background_key_event_x11(display, window, shift, KeyRelease, ShiftMask);
+    if (!down_ok) {
         return fail("XSendEvent key press failed");
     }
-    if (!send_background_key_event_x11(display, window, keycode, KeyRelease, key.shift ? ShiftMask : 0)) {
+    if (!up_ok) {
         return fail("XSendEvent key release failed");
     }
-    if (key.shift && !send_background_key_event_x11(display, window, shift, KeyRelease, ShiftMask)) {
+    if (!shift_up_ok) {
         return fail("XSendEvent shift release failed");
     }
     return ok("background key input sent");
@@ -1654,15 +1783,39 @@ driver::Settings resolve_driver_settings() {
     return driver::resolve_settings(layers);
 }
 
+// IbInputSimulator.dll maintains a process-global singleton; share one process-wide
+// DriverSession instead of per-thread instances that would double-destroy it.
 DriverSession &driver_session() {
-    static thread_local DriverSession session;
+    static DriverSession session;
     session.configure(resolve_driver_settings());
     return session;
 }
 #elif defined(KISEKI_HAS_X11) && !defined(__APPLE__)
 struct NativeX11 {
-    Display *display = XOpenDisplay(nullptr);
+    Display *display = nullptr;
+    std::string display_name;
+    std::string xauthority;
     XTestApi xtest;
+
+    void ensure_current_display(bool allow_reopen) {
+        const char* env_disp = std::getenv("DISPLAY");
+        const char* env_auth = std::getenv("XAUTHORITY");
+        const std::string cur_disp = env_disp ? env_disp : "";
+        const std::string cur_auth = env_auth ? env_auth : "";
+        if (display && (!allow_reopen || (cur_disp == display_name && cur_auth == xauthority))) {
+            return;
+        }
+        if (display) {
+            XCloseDisplay(display);
+            display = nullptr;
+        }
+        display_name = cur_disp;
+        xauthority = cur_auth;
+        if (!cur_disp.empty()) {
+            display = XOpenDisplay(nullptr);
+        }
+    }
+
     ~NativeX11() {
         if (display)
             XCloseDisplay(display);
@@ -1670,6 +1823,7 @@ struct NativeX11 {
 };
 NativeX11 &native_x11() {
     static thread_local NativeX11 value;
+    value.ensure_current_display(owned_keys.empty() && owned_buttons.empty());
     return value;
 }
 #endif
@@ -2323,6 +2477,7 @@ OperationResult mouse_drag_absolute(const std::vector<MousePoint> &points, const
     const auto ready = check_backend(backend);
     if (!ready.ok)
         return ready;
+    MousePoint last_position = points.front();
     ReleaseStack releases;
     for (const auto &key : keys) {
         if (native_key_down(key, backend))
@@ -2332,7 +2487,6 @@ OperationResult mouse_drag_absolute(const std::vector<MousePoint> &points, const
             return releases.finish(result);
         releases.add(key, [key, backend] { return key_action(key, false, backend, true); });
     }
-    MousePoint last_position = points.front();
     auto move = [&](const MousePoint &point) {
         const auto result = move_native_mouse(MouseOptions{0, 0, point.x, point.y, true, backend, "none"}, backend);
         if (result.ok)
@@ -2490,6 +2644,13 @@ OperationResult background_type_text(const kiseki::platform::target::TargetQuery
 #ifdef KISEKI_HAS_X11
     return with_target_window(target, [&](Display* display, Window window) {
         for (const unsigned char c : text) {
+            const X11TextKey key = x11_text_key_for_char(c);
+            if (key.keysym == NoSymbol || XKeysymToKeycode(display, key.keysym) == 0) {
+                return fail(unsupported_x11_text_byte(c));
+            }
+        }
+        for (const unsigned char c : text) {
+            if (input_cancelled()) return fail("input cancelled");
             const auto result = send_background_text_key_x11(display, window, c);
             if (!result.ok) {
                 return result;
@@ -2504,6 +2665,7 @@ OperationResult background_type_text(const kiseki::platform::target::TargetQuery
 }
 
 OperationResult background_tap_key(const kiseki::platform::target::TargetQuery& target, const std::string& key) {
+    if (input_cancelled()) return fail("input cancelled");
     if (key.empty()) {
         return fail("no key specified");
     }
@@ -2811,9 +2973,10 @@ OperationResult background_mouse_drag(const BackgroundDragOptions& options) {
         validate_drag_timing(options.points, options.step_delay_ms, options.start_hold_ms, options.end_hold_ms);
     if (!timing.ok)
         return timing;
-    if (options.button != "left" && options.button != "right" && options.button != "middle" && options.button != "x1" &&
-        options.button != "x2")
-        return fail("unsupported drag button: " + options.button);
+    const auto button = lower_copy(options.button);
+    if (button != "left" && button != "right" && button != "middle" && button != "x1" &&
+        button != "x2")
+        return fail("unsupported drag button: " + button);
     const auto resolved = kiseki::platform::target::resolve_window(options.target);
     if (!resolved.ok)
         return fail(resolved.error);
@@ -2822,21 +2985,23 @@ OperationResult background_mouse_drag(const BackgroundDragOptions& options) {
 #ifdef _WIN32
     if (const auto hwnd = hwnd_from_id(resolved.window.id)) {
         const auto found = background_mouse_states.find(*hwnd);
-        borrowed = found != background_mouse_states.end() && found->second.buttons.contains(options.button);
+        borrowed = found != background_mouse_states.end() && found->second.buttons.contains(button);
     }
 #elif defined(KISEKI_HAS_X11)
-    const auto found = background_mouse_states.find(static_cast<Window>(std::stoull(resolved.window.id, nullptr, 0)));
-    borrowed = found != background_mouse_states.end() && found->second.buttons.contains(options.button);
+    if (const auto parsed = parse_x11_window_id(resolved.window.id)) {
+        const auto found = background_mouse_states.find(*parsed);
+        borrowed = found != background_mouse_states.end() && found->second.buttons.contains(button);
+    }
 #endif
-    BackgroundMouseOptions mouse{target, options.points.front().x, options.points.front().y, options.button + "-down"};
+    BackgroundMouseOptions mouse{target, options.points.front().x, options.points.front().y, button + "-down"};
     mouse.binding = std::make_shared<BackgroundMouseBinding>();
     auto result = background_mouse_action(mouse);
     if (!result.ok)
         return result;
     ReleaseStack release;
     if (!borrowed)
-        release.add(options.button, [&] {
-            mouse.click = options.button + "-up";
+        release.add(button, [&] {
+            mouse.click = button + "-up";
             mouse.cleanup_only = true;
             return background_mouse_action(mouse);
         });

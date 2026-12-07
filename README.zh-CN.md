@@ -2,7 +2,7 @@
 
 **给 AI Agent 的一双手：一个原生、跨平台、可验证的桌面操作命令行。**
 
-[English](README.md) · 简体中文
+[English](README.md) · [繁體中文](README.zh-TW.md) · 简体中文 · [安全策略](SECURITY.md)
 
 Kiseki Input 是一个用 C++ 写的原生 CLI：键盘鼠标输入、系统截图、可重放的 JSON 宏、教学录制（动作序列 + 关键帧）、连拍、心跳通知，以及一个只管配置的本地 WebUI——一个小工具全包。
 

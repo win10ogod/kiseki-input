@@ -26,14 +26,20 @@ FetchContent_Declare(
 )
 FetchContent_Declare(
     cpp_httplib
-    URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.15.3.tar.gz
-    URL_HASH SHA256=2121bbf38871bb2aafb5f7f2b9b94705366170909f434428352187cb0216124e
+    URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.70.0.tar.gz
+    URL_HASH SHA256=8692d235059c79e96967688f172e9db0ae3a3aebceeeadbe8606f28418775a48
 )
 FetchContent_Declare(
     Catch2
     URL https://github.com/catchorg/Catch2/archive/refs/tags/v3.5.2.tar.gz
     URL_HASH SHA256=269543a49eb76f40b3f93ff231d4c24c27a7e16c90e47d2e45bcc564de470c6e
 )
+
+set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
 
 FetchContent_MakeAvailable(CLI11 nlohmann_json cpp_httplib)
 
@@ -153,6 +159,9 @@ add_library(kiseki_webui STATIC
 target_compile_features(kiseki_webui PUBLIC cxx_std_20)
 target_include_directories(kiseki_webui PUBLIC src)
 target_link_libraries(kiseki_webui PRIVATE kiseki_core httplib::httplib)
+if(WIN32)
+    target_link_libraries(kiseki_webui PRIVATE bcrypt)
+endif()
 set_target_properties(kiseki_webui PROPERTIES CXX_EXTENSIONS OFF)
 
 add_library(kiseki_cli STATIC

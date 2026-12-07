@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <span>
 #include <string>
 #include <system_error>
@@ -50,12 +51,31 @@ CaptureResult write_bgra_bmp(
         return fail(output_path, "invalid bitmap dimensions");
     }
 
-    const auto expected_size = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U;
+    constexpr std::uint32_t file_header_size = 14;
+    constexpr std::uint32_t dib_header_size = 40;
+    constexpr std::uint32_t pixel_offset = file_header_size + dib_header_size;
+    constexpr std::uint64_t max_pixel_bytes =
+        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) - pixel_offset;
+
+    const std::uint64_t wide_pixels =
+        static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+    if (wide_pixels > max_pixel_bytes / 4ULL ||
+        wide_pixels * 4ULL > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        return fail(output_path, "bitmap dimensions exceed BMP 32-bit size limit");
+    }
+
+    const auto expected_size = static_cast<std::size_t>(wide_pixels * 4ULL);
     if (bgra_pixels.size() != expected_size) {
         return fail(output_path, "bitmap pixel buffer size does not match dimensions");
     }
 
     std::error_code error_code;
+    const auto sym = std::filesystem::symlink_status(output_path, error_code);
+    if (!error_code && std::filesystem::is_symlink(sym)) {
+        return fail(output_path, "refusing to write bitmap through symlink");
+    }
+    error_code.clear();
+
     const auto parent = output_path.parent_path();
     if (!parent.empty()) {
         std::filesystem::create_directories(parent, error_code);
@@ -64,15 +84,12 @@ CaptureResult write_bgra_bmp(
         }
     }
 
-    std::ofstream file{output_path, std::ios::binary};
+    std::ofstream file{output_path, std::ios::binary | std::ios::trunc};
     if (!file) {
         return fail(output_path, "failed to open output file");
     }
 
     const std::uint32_t pixel_bytes = static_cast<std::uint32_t>(expected_size);
-    const std::uint32_t file_header_size = 14;
-    const std::uint32_t dib_header_size = 40;
-    const std::uint32_t pixel_offset = file_header_size + dib_header_size;
 
     file.put('B');
     file.put('M');
@@ -97,6 +114,8 @@ CaptureResult write_bgra_bmp(
     const bool write_ok = static_cast<bool>(file);
     file.close();
     if (!write_ok || !file) {
+        std::error_code rm_ec;
+        std::filesystem::remove(output_path, rm_ec);
         return fail(output_path, "failed to write output file");
     }
 

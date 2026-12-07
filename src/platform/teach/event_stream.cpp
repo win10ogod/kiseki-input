@@ -71,7 +71,9 @@ struct NativeEventStream::Impl {
     int last_released_key = -1;
     std::uint64_t last_release_time = 0;
     std::promise<std::optional<std::string>> ready;
-    explicit Impl(Clock::time_point epoch) : start(epoch) {}
+    explicit Impl(Clock::time_point epoch) : start(epoch) {
+        queue.reserve(256);
+    }
     void push(RawEvent event) {
         event.timestamp_us = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
@@ -96,69 +98,75 @@ struct NativeEventStream::Impl {
 #ifdef _WIN32
     static thread_local Impl *active;
     static LRESULT CALLBACK keyboard(int code, WPARAM message, LPARAM data) {
-        if (code == HC_ACTION && active) {
-            const auto &k = *reinterpret_cast<KBDLLHOOKSTRUCT *>(data);
-            RawEvent e;
-            e.kind = Kind::key;
-            e.code = static_cast<int>(k.vkCode);
-            e.scan = static_cast<int>(k.scanCode);
-            e.flags = k.flags;
-            e.source_time = k.time;
-            e.injected = (k.flags & LLKHF_INJECTED) != 0;
-            e.down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-            active->push(std::move(e));
+        try {
+            if (code == HC_ACTION && active && data != 0) {
+                const auto &k = *reinterpret_cast<KBDLLHOOKSTRUCT *>(data);
+                RawEvent e;
+                e.kind = Kind::key;
+                e.code = static_cast<int>(k.vkCode);
+                e.scan = static_cast<int>(k.scanCode);
+                e.flags = k.flags;
+                e.source_time = k.time;
+                e.injected = (k.flags & LLKHF_INJECTED) != 0;
+                e.down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+                active->push(std::move(e));
+            }
+        } catch (...) {
         }
         return CallNextHookEx(nullptr, code, message, data);
     }
     static LRESULT CALLBACK pointer(int code, WPARAM message, LPARAM data) {
-        if (code == HC_ACTION && active) {
-            const auto &m = *reinterpret_cast<MSLLHOOKSTRUCT *>(data);
-            RawEvent e;
-            e.x = m.pt.x;
-            e.y = m.pt.y;
-            e.flags = m.flags;
-            e.source_time = m.time;
-            e.injected = (m.flags & LLMHF_INJECTED) != 0;
-            switch (message) {
-            case WM_MOUSEMOVE:
-                e.kind = Kind::move;
-                break;
-            case WM_LBUTTONDOWN:
-            case WM_LBUTTONUP:
-                e.kind = Kind::button;
-                e.code = 0;
-                e.down = message == WM_LBUTTONDOWN;
-                break;
-            case WM_RBUTTONDOWN:
-            case WM_RBUTTONUP:
-                e.kind = Kind::button;
-                e.code = 1;
-                e.down = message == WM_RBUTTONDOWN;
-                break;
-            case WM_MBUTTONDOWN:
-            case WM_MBUTTONUP:
-                e.kind = Kind::button;
-                e.code = 2;
-                e.down = message == WM_MBUTTONDOWN;
-                break;
-            case WM_XBUTTONDOWN:
-            case WM_XBUTTONUP:
-                e.kind = Kind::button;
-                e.code = HIWORD(m.mouseData) == XBUTTON1 ? 3 : 4;
-                e.down = message == WM_XBUTTONDOWN;
-                break;
-            case WM_MOUSEWHEEL:
-                e.kind = Kind::wheel;
-                e.wheel = static_cast<SHORT>(HIWORD(m.mouseData));
-                break;
-            case WM_MOUSEHWHEEL:
-                e.kind = Kind::wheel;
-                e.hwheel = static_cast<SHORT>(HIWORD(m.mouseData));
-                break;
-            default:
-                return CallNextHookEx(nullptr, code, message, data);
+        try {
+            if (code == HC_ACTION && active && data != 0) {
+                const auto &m = *reinterpret_cast<MSLLHOOKSTRUCT *>(data);
+                RawEvent e;
+                e.x = m.pt.x;
+                e.y = m.pt.y;
+                e.flags = m.flags;
+                e.source_time = m.time;
+                e.injected = (m.flags & LLMHF_INJECTED) != 0;
+                switch (message) {
+                case WM_MOUSEMOVE:
+                    e.kind = Kind::move;
+                    break;
+                case WM_LBUTTONDOWN:
+                case WM_LBUTTONUP:
+                    e.kind = Kind::button;
+                    e.code = 0;
+                    e.down = message == WM_LBUTTONDOWN;
+                    break;
+                case WM_RBUTTONDOWN:
+                case WM_RBUTTONUP:
+                    e.kind = Kind::button;
+                    e.code = 1;
+                    e.down = message == WM_RBUTTONDOWN;
+                    break;
+                case WM_MBUTTONDOWN:
+                case WM_MBUTTONUP:
+                    e.kind = Kind::button;
+                    e.code = 2;
+                    e.down = message == WM_MBUTTONDOWN;
+                    break;
+                case WM_XBUTTONDOWN:
+                case WM_XBUTTONUP:
+                    e.kind = Kind::button;
+                    e.code = HIWORD(m.mouseData) == XBUTTON1 ? 3 : 4;
+                    e.down = message == WM_XBUTTONDOWN;
+                    break;
+                case WM_MOUSEWHEEL:
+                    e.kind = Kind::wheel;
+                    e.wheel = static_cast<SHORT>(HIWORD(m.mouseData));
+                    break;
+                case WM_MOUSEHWHEEL:
+                    e.kind = Kind::wheel;
+                    e.hwheel = static_cast<SHORT>(HIWORD(m.mouseData));
+                    break;
+                default:
+                    return CallNextHookEx(nullptr, code, message, data);
+                }
+                active->push(std::move(e));
             }
-            active->push(std::move(e));
+        } catch (...) {
         }
         return CallNextHookEx(nullptr, code, message, data);
     }
@@ -198,112 +206,80 @@ struct NativeEventStream::Impl {
 #elif defined(__APPLE__)
     CFMachPortRef tap = nullptr;
     static CGEventRef callback(CGEventTapProxy, CGEventType type, CGEventRef event, void *context) {
-        auto &self = *static_cast<Impl *>(context);
-        if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-            RawEvent status;
-            status.kind = Kind::status;
-            status.message = "macOS event tap was disabled; event gap possible; tap re-enabled";
-            self.push(std::move(status));
-            CGEventTapEnable(self.tap, true);
-            return event;
-        }
-        RawEvent e;
-        e.source_time = CGEventGetTimestamp(event);
-        e.flags = CGEventGetFlags(event);
-        const auto point = CGEventGetLocation(event);
-        e.x = point.x;
-        e.y = point.y;
-        if (type == kCGEventKeyDown || type == kCGEventKeyUp || type == kCGEventFlagsChanged) {
-            e.kind = Kind::key;
-            e.code = static_cast<int>(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
-            e.scan = e.code;
-            e.down = type == kCGEventKeyDown;
-            e.repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-            if (type == kCGEventFlagsChanged) {
-                std::uint64_t mask = 0;
-                switch (e.code) {
-                case 56:
-                    mask = 0x2;
-                    break;
-                case 60:
-                    mask = 0x4;
-                    break;
-                case 59:
-                    mask = 0x1;
-                    break;
-                case 62:
-                    mask = 0x2000;
-                    break;
-                case 58:
-                    mask = 0x20;
-                    break;
-                case 61:
-                    mask = 0x40;
-                    break;
-                case 55:
-                    mask = 0x8;
-                    break;
-                case 54:
-                    mask = 0x10;
-                    break;
-                case 57:
-                    mask = kCGEventFlagMaskAlphaShift;
-                    break;
-                case 63:
-                    mask = kCGEventFlagMaskSecondaryFn;
-                    break;
-                default:
-                    break;
+        try {
+            auto &self = *static_cast<Impl *>(context);
+            if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+                RawEvent status;
+                status.kind = Kind::status;
+                if (!self.stopping && type == kCGEventTapDisabledByTimeout && self.tap != nullptr) {
+                    status.message = "macOS event tap timed out; event gap possible; tap re-enabled";
+                    self.push(std::move(status));
+                    CGEventTapEnable(self.tap, true);
+                } else {
+                    status.message = "macOS event tap was disabled by system/user; event gap possible";
+                    self.push(std::move(status));
                 }
-                std::uint64_t group = 0, devices = 0;
-                switch (e.code) {
-                case 56:
-                case 60:
-                    group = kCGEventFlagMaskShift;
-                    devices = 0x6;
-                    break;
-                case 59:
-                case 62:
-                    group = kCGEventFlagMaskControl;
-                    devices = 0x2001;
-                    break;
-                case 58:
-                case 61:
-                    group = kCGEventFlagMaskAlternate;
-                    devices = 0x60;
-                    break;
-                case 55:
-                case 54:
-                    group = kCGEventFlagMaskCommand;
-                    devices = 0x18;
-                    break;
-                default:
-                    break;
-                }
-                // CGEvent injectors may provide only the aggregate modifier flag.
-                // In that case, flagsChanged still identifies which key changed.
-                e.down = group && (e.flags & group) && !(e.flags & devices) ? !self.keys[e.code & 255]
-                         : mask                                             ? (e.flags & mask) != 0
-                                                                            : !self.keys[e.code & 255];
+                return event;
             }
-        } else if (type == kCGEventScrollWheel) {
-            e.kind = Kind::wheel;
-            const bool continuous = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
-            e.code = continuous ? 1 : 0;
-            e.wheel = CGEventGetDoubleValueField(event, continuous ? kCGScrollWheelEventPointDeltaAxis1
-                                                                   : kCGScrollWheelEventFixedPtDeltaAxis1);
-            e.hwheel = -CGEventGetDoubleValueField(event, continuous ? kCGScrollWheelEventPointDeltaAxis2
-                                                                     : kCGScrollWheelEventFixedPtDeltaAxis2);
-        } else if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged ||
-                   type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged) {
-            e.kind = Kind::move;
-        } else {
-            e.kind = Kind::button;
-            e.code = static_cast<int>(CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber));
-            e.down = type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
-            e.click_count = static_cast<int>(CGEventGetIntegerValueField(event, kCGMouseEventClickState));
+            RawEvent e;
+            e.source_time = CGEventGetTimestamp(event);
+            e.flags = CGEventGetFlags(event);
+            const auto point = CGEventGetLocation(event);
+            e.x = point.x;
+            e.y = point.y;
+            if (type == kCGEventKeyDown || type == kCGEventKeyUp || type == kCGEventFlagsChanged) {
+                e.kind = Kind::key;
+                e.code = static_cast<int>(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
+                e.scan = e.code;
+                e.down = type == kCGEventKeyDown;
+                e.repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+                if (type == kCGEventFlagsChanged) {
+                    std::uint64_t mask = 0;
+                    switch (e.code) {
+                    case 56: mask = 0x2; break;
+                    case 60: mask = 0x4; break;
+                    case 59: mask = 0x1; break;
+                    case 62: mask = 0x2000; break;
+                    case 58: mask = 0x20; break;
+                    case 61: mask = 0x40; break;
+                    case 55: mask = 0x8; break;
+                    case 54: mask = 0x10; break;
+                    case 57: mask = kCGEventFlagMaskAlphaShift; break;
+                    case 63: mask = kCGEventFlagMaskSecondaryFn; break;
+                    default: break;
+                    }
+                    std::uint64_t group = 0, devices = 0;
+                    switch (e.code) {
+                    case 56: case 60: group = kCGEventFlagMaskShift; devices = 0x6; break;
+                    case 59: case 62: group = kCGEventFlagMaskControl; devices = 0x2001; break;
+                    case 58: case 61: group = kCGEventFlagMaskAlternate; devices = 0x60; break;
+                    case 55: case 54: group = kCGEventFlagMaskCommand; devices = 0x18; break;
+                    default: break;
+                    }
+                    e.down = group && (e.flags & group) && !(e.flags & devices) ? !self.keys[e.code & 255]
+                             : mask                                             ? (e.flags & mask) != 0
+                                                                                : !self.keys[e.code & 255];
+                }
+            } else if (type == kCGEventScrollWheel) {
+                e.kind = Kind::wheel;
+                const bool continuous = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
+                e.code = continuous ? 1 : 0;
+                e.wheel = CGEventGetDoubleValueField(event, continuous ? kCGScrollWheelEventPointDeltaAxis1
+                                                                       : kCGScrollWheelEventFixedPtDeltaAxis1);
+                e.hwheel = -CGEventGetDoubleValueField(event, continuous ? kCGScrollWheelEventPointDeltaAxis2
+                                                                         : kCGScrollWheelEventFixedPtDeltaAxis2);
+            } else if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged ||
+                       type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged) {
+                e.kind = Kind::move;
+            } else {
+                e.kind = Kind::button;
+                e.code = static_cast<int>(CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber));
+                e.down = type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
+                e.click_count = static_cast<int>(CGEventGetIntegerValueField(event, kCGMouseEventClickState));
+            }
+            self.push(std::move(e));
+        } catch (...) {
         }
-        self.push(std::move(e));
         return event;
     }
     void run() {
@@ -341,63 +317,74 @@ struct NativeEventStream::Impl {
         while (!stopping)
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, false);
         CGEventTapEnable(tap, false);
+        CFMachPortInvalidate(tap);
         CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
         CFRelease(source);
         CFRelease(tap);
         tap = nullptr;
     }
 #elif defined(KISEKI_HAS_XRECORD)
+    std::atomic<bool> end_of_data{false};
     static void callback(XPointer context, XRecordInterceptData *data) {
-        auto &self = *reinterpret_cast<Impl *>(context);
-        if (data->category == XRecordFromServer) {
-            for (unsigned long offset = 0; offset + 32 <= data->data_len * 4; offset += 32) {
-                xEvent event{};
-                std::memcpy(&event, data->data + offset, 32);
-                auto time = event.u.keyButtonPointer.time;
-                auto x = event.u.keyButtonPointer.rootX;
-                auto y = event.u.keyButtonPointer.rootY;
-                auto state = event.u.keyButtonPointer.state;
-                if (data->client_swapped) {
-                    time = __builtin_bswap32(time);
-                    x = static_cast<INT16>(__builtin_bswap16(static_cast<CARD16>(x)));
-                    y = static_cast<INT16>(__builtin_bswap16(static_cast<CARD16>(y)));
-                    state = __builtin_bswap16(state);
-                }
-                RawEvent e;
-                e.source_time = time;
-                e.x = x;
-                e.y = y;
-                e.flags = state;
-                const auto type = event.u.u.type & 0x7f;
-                const auto detail = event.u.u.detail;
-                if (type == KeyPress || type == KeyRelease) {
-                    e.kind = Kind::key;
-                    e.code = detail;
-                    e.scan = detail;
-                    e.down = type == KeyPress;
-                } else if (type == MotionNotify)
-                    e.kind = Kind::move;
-                else if (type == ButtonPress || type == ButtonRelease) {
-                    if (detail >= 4 && detail <= 7) {
-                        if (type == ButtonRelease)
-                            continue;
-                        e.kind = Kind::wheel;
-                        e.wheel = detail == 4 ? 120 : detail == 5 ? -120 : 0;
-                        e.hwheel = detail == 7 ? 120 : detail == 6 ? -120 : 0;
-                    } else {
-                        e.kind = Kind::button;
-                        e.down = type == ButtonPress;
-                        e.code = detail == 1   ? 0
-                                 : detail == 3 ? 1
-                                 : detail == 2 ? 2
-                                 : detail == 8 ? 3
-                                 : detail == 9 ? 4
-                                               : detail;
+        if (!data) {
+            return;
+        }
+        try {
+            auto &self = *reinterpret_cast<Impl *>(context);
+            if (data->category == XRecordEndOfData) {
+                self.end_of_data.store(true, std::memory_order_relaxed);
+            } else if (data->category == XRecordFromServer && data->data != nullptr) {
+                const std::uint64_t total_bytes = static_cast<std::uint64_t>(data->data_len) * 4ULL;
+                for (std::uint64_t offset = 0; offset + 32ULL <= total_bytes; offset += 32ULL) {
+                    xEvent event{};
+                    std::memcpy(&event, data->data + offset, 32);
+                    auto time = event.u.keyButtonPointer.time;
+                    auto x = event.u.keyButtonPointer.rootX;
+                    auto y = event.u.keyButtonPointer.rootY;
+                    auto state = event.u.keyButtonPointer.state;
+                    if (data->client_swapped) {
+                        time = __builtin_bswap32(time);
+                        x = static_cast<INT16>(__builtin_bswap16(static_cast<CARD16>(x)));
+                        y = static_cast<INT16>(__builtin_bswap16(static_cast<CARD16>(y)));
+                        state = __builtin_bswap16(state);
                     }
-                } else
-                    continue;
-                self.push(std::move(e));
+                    RawEvent e;
+                    e.source_time = time;
+                    e.x = x;
+                    e.y = y;
+                    e.flags = state;
+                    const auto type = event.u.u.type & 0x7f;
+                    const auto detail = event.u.u.detail;
+                    if (type == KeyPress || type == KeyRelease) {
+                        e.kind = Kind::key;
+                        e.code = detail;
+                        e.scan = detail;
+                        e.down = type == KeyPress;
+                    } else if (type == MotionNotify)
+                        e.kind = Kind::move;
+                    else if (type == ButtonPress || type == ButtonRelease) {
+                        if (detail >= 4 && detail <= 7) {
+                            if (type == ButtonRelease)
+                                continue;
+                            e.kind = Kind::wheel;
+                            e.wheel = detail == 4 ? 120 : detail == 5 ? -120 : 0;
+                            e.hwheel = detail == 7 ? 120 : detail == 6 ? -120 : 0;
+                        } else {
+                            e.kind = Kind::button;
+                            e.down = type == ButtonPress;
+                            e.code = detail == 1   ? 0
+                                     : detail == 3 ? 1
+                                     : detail == 2 ? 2
+                                     : detail == 8 ? 3
+                                     : detail == 9 ? 4
+                                                   : detail;
+                        }
+                    } else
+                        continue;
+                    self.push(std::move(e));
+                }
             }
+        } catch (...) {
         }
         XRecordFreeData(data);
     }
@@ -443,14 +430,33 @@ struct NativeEventStream::Impl {
         }
         ready.set_value(std::nullopt);
         pollfd fd{ConnectionNumber(data), POLLIN, 0};
+        bool disconnected = false;
         while (!stopping) {
-            XRecordProcessReplies(data);
-            poll(&fd, 1, 25);
+            fd.revents = 0;
+            const int ready_count = poll(&fd, 1, 25);
+            if (ready_count < 0) continue;
+            if ((fd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                disconnected = true;
+                break;
+            }
+            if (ready_count > 0 && (fd.revents & POLLIN) != 0) {
+                XRecordProcessReplies(data);
+            }
         }
-        XRecordDisableContext(control, context);
-        XSync(control, False);
-        XRecordProcessReplies(data);
-        XRecordFreeContext(control, context);
+        if (!disconnected) {
+            XRecordDisableContext(control, context);
+            XSync(control, False);
+            const auto drain_deadline = Clock::now() + std::chrono::milliseconds(500);
+            while (!end_of_data.load(std::memory_order_relaxed) && Clock::now() < drain_deadline) {
+                fd.revents = 0;
+                const int ready_count = poll(&fd, 1, 25);
+                if (ready_count <= 0 || (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    break;
+                }
+                XRecordProcessReplies(data);
+            }
+            XRecordFreeContext(control, context);
+        }
         XCloseDisplay(data);
         XCloseDisplay(control);
     }
@@ -525,9 +531,11 @@ std::vector<nlohmann::json> NativeEventStream::drain() {
                 static_cast<LONG>((raw.scan | ((raw.flags & LLKHF_EXTENDED) ? 0x100 : 0)) << 16), name, 128);
             if (length > 0) {
                 const int count = WideCharToMultiByte(CP_UTF8, 0, name, length, nullptr, 0, nullptr, nullptr);
-                std::string value(static_cast<std::size_t>(count), '\0');
-                WideCharToMultiByte(CP_UTF8, 0, name, length, value.data(), count, nullptr, nullptr);
-                e["key"] = value;
+                if (count > 0) {
+                    std::string value(static_cast<std::size_t>(count), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, name, length, value.data(), count, nullptr, nullptr);
+                    e["key"] = value;
+                }
             }
 #endif
         } else if (raw.kind == Kind::status) {

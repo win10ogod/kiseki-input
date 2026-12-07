@@ -153,3 +153,27 @@ TEST_CASE("save failure reports operation and path context") {
     REQUIRE(save_result.error.find("failed to create config directory") != std::string::npos);
     REQUIRE(save_result.error.find(parent_file.string()) != std::string::npos);
 }
+
+TEST_CASE("relative xdg config home is ignored in favor of home on linux") {
+    EnvironmentSnapshot env;
+    env.xdg_config_home = "relative/config";
+    env.home = "/home/a";
+
+    const auto path = default_config_path(env, PlatformKind::Linux);
+
+    REQUIRE(path.generic_string() == "/home/a/.config/kiseki-input/config.json");
+}
+
+TEST_CASE("empty environment fails closed instead of falling back to current directory") {
+    EnvironmentSnapshot env;
+    const auto windows_path = default_config_path(env, PlatformKind::Windows);
+    const auto macos_path = default_config_path(env, PlatformKind::MacOS);
+    const auto linux_path = default_config_path(env, PlatformKind::Linux);
+    REQUIRE(windows_path.empty());
+    REQUIRE(macos_path.empty());
+    REQUIRE(linux_path.empty());
+
+    ConfigStore store{windows_path};
+    REQUIRE_FALSE(store.load_or_default().ok);
+    REQUIRE_FALSE(store.save(default_config()).ok);
+}

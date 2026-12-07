@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <string_view>
 #include <utility>
 
@@ -13,6 +14,31 @@ bool one_of(std::string_view value, const auto& allowed) {
     return std::find(allowed.begin(), allowed.end(), value) != allowed.end();
 }
 
+bool contains_control_chars(std::string_view value) {
+    return std::any_of(value.begin(), value.end(), [](char c) {
+        const auto byte = static_cast<unsigned char>(c);
+        return byte < 0x20 || byte == 0x7f;
+    });
+}
+
+bool contains_nul_or_newline(std::string_view value) {
+    return std::any_of(value.begin(), value.end(), [](char c) {
+        return c == '\0' || c == '\r' || c == '\n';
+    });
+}
+
+bool is_unc_or_network_path(std::string_view value) {
+    return value.starts_with("\\\\") || value.starts_with("//");
+}
+
+std::string lower_ascii(std::string_view value) {
+    std::string out(value.size(), '\0');
+    std::transform(value.begin(), value.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return out;
+}
+
 void add_issue(ValidationResult& result, std::string path, std::string message) {
     result.issues.push_back(ValidationIssue{
         .path = std::move(path),
@@ -20,6 +46,11 @@ void add_issue(ValidationResult& result, std::string path, std::string message) 
     });
 }
 
+}
+
+bool is_loopback_host(std::string_view host) {
+    const std::string normalized = lower_ascii(host);
+    return normalized == "127.0.0.1" || normalized == "::1" || normalized == "[::1]" || normalized == "localhost";
 }
 
 bool ValidationResult::valid() const {
@@ -41,6 +72,11 @@ ValidationResult validate_config(const AppConfig& config) {
 
     if (config.webui.host.empty()) {
         add_issue(result, "webui.host", "host must not be empty");
+    } else if (contains_control_chars(config.webui.host) || !is_loopback_host(config.webui.host)) {
+        add_issue(
+            result,
+            "webui.host",
+            "host must be a loopback address (127.0.0.1, ::1, or localhost); use CLI --host with --allow-non-loopback to expose non-loopback");
     }
 
     if (config.webui.port == 0) {
@@ -53,6 +89,8 @@ ValidationResult validate_config(const AppConfig& config) {
 
     if (config.heartbeat.notification_enabled && config.heartbeat.message.empty()) {
         add_issue(result, "heartbeat.message", "message must not be empty when notifications are enabled");
+    } else if (contains_control_chars(config.heartbeat.message)) {
+        add_issue(result, "heartbeat.message", "message must not contain control characters");
     }
 
     constexpr std::array<std::string_view, 2> input_backends{
@@ -96,6 +134,14 @@ ValidationResult validate_config(const AppConfig& config) {
 
     if (config.input.linux_driver != "uinput") {
         add_issue(result, "input.linuxDriver", "linuxDriver must be uinput");
+    }
+
+    if (contains_nul_or_newline(config.screenshot.default_output_directory) ||
+        is_unc_or_network_path(config.screenshot.default_output_directory)) {
+        add_issue(
+            result,
+            "screenshot.defaultOutputDirectory",
+            "defaultOutputDirectory must be a local path without control characters or UNC/network prefixes");
     }
 
     if (config.screenshot.burst_fps < 1 || config.screenshot.burst_fps > 240) {

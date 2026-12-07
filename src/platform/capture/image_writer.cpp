@@ -437,6 +437,10 @@ CaptureResult write_bgra_png(
     if (const auto error = validate_pixels(width, height, bgra_pixels); !error.empty()) {
         return fail(output_path, error);
     }
+    std::error_code sym_ec;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(output_path, sym_ec))) {
+        return fail(output_path, "refusing to write PNG screenshot through symlink");
+    }
     if (const auto error = create_parent_directory(output_path); !error.empty()) {
         return fail(output_path, error);
     }

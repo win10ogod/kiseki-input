@@ -12,7 +12,7 @@ kiseki background cua windows
 
 `setup`, `windows`, and `launch` are workflow boundaries. They install a missing official Driver, check for an update when the automatic check is due and apply it, and make sure the daemon runs. Input commands, state, screenshots, and raw tool calls do not update or restart the provider. After a workflow boundary that updates CUA, acquire fresh state before any element action.
 
-Update cadence: an automatic check runs at most once per 24 hours for an installed binary and version, and uses the Driver's own one-hour cache (`check-update --json`). A successful check is recorded in Kiseki's `update-state.json`; a failed check is not recorded, stays visible in `warnings`, and is retried at the next workflow start. An installed provider stays usable when a check fails. `background cua update` checks now, bypassing the cache (`--no-cache`); `--apply` installs an available update. The selected stable/nightly channel is retained; after `driver -- channel set ...` run `update --apply`.
+Update cadence: an automatic check runs at most once per 24 hours for an installed binary and version, and uses the Driver's own one-hour cache (`check-update --json`). A successful check is recorded in Kiseki's `update-state.json`; a failed check is not recorded, stays visible in `warnings`, and is retried at the next workflow start. An installed provider stays usable when a check fails. `background cua update` checks now, bypassing the cache (`--no-cache`); `--apply` installs an available update. The selected stable/nightly channel is retained; after `driver -- channel set ...` run `update --apply`. Installation enforces HTTPS-only URLs and redirects (TLS 1.2+), stages scripts in a private temporary file before execution (never piping directly into a shell), and resolves `powershell.exe` from System32 on Windows.
 
 `setup` always checks the daemon. `windows` and `launch` skip that probe when nothing was installed or replaced: their call starts the daemon (through setup) only when it reports that no daemon is running, and is then repeated once — nothing ran the first time.
 
@@ -179,6 +179,15 @@ kiseki background cua recording -- stop
 ```
 
 `visual-regions` passes the capture-bound `parse_visual_regions` request with the same named session as capture. The optional perception extension is a separately installed preview; this bridge neither installs it implicitly nor replaces its `not_installed` or capture-validity result. Driver trajectories record agent operations and are distinct from Kiseki's human demonstration `teach record` bundles.
+
+## Newer upstream `trycua/cua` (`cua-driver` v0.73+) capabilities & platform notes
+
+Because `tools`, `describe`, `call`, and `driver -- ...` forward directly to the installed `cua-driver`, newer upstream capabilities beyond 0.49.9 are also immediately reachable without waiting for new Kiseki subcommands:
+
+- **Native MCP server:** Recent `cua-driver` releases (`v0.73+`) ship a built-in MCP server (`kiseki background cua driver -- mcp ...`) exposing the provider's full tool surface directly to MCP clients.
+- **Permission modes & delivery control:** Upstream supports `standard`, `bounded`, and `unrestricted` permission modes plus explicit `delivery_mode` (`background` vs `foreground`) on actions. Kiseki preserves the user's configured policy and never silently downgrades a background refusal into foreground input.
+- **User input observation & browser-use:** Newer `cua-driver` adds `get_user_input_events` (Windows and macOS), extension-free Chromium browser automation, and encrypted Computer History previews on macOS — all reachable via `kiseki background cua tools` / `describe` / `call`.
+- **Windows backend specifics:** Upstream `cua-driver` on Windows does not ship a kernel HID driver. Its background path uses UI Automation, `PostMessage`, and `PrintWindow` (returning an explicit `background_unavailable` refusal for targets that reject background messages), while foreground input uses `SendInput` and an optional `cua-driver-uia.exe` helper (`uiAccess="true"`, which on Windows requires code signing and a protected install directory to elevate). Upstream also tracks an Indirect Display Driver (IDD) virtual monitor proposal (`agent_display`, RFC `#9184`) for isolated Windows agent displays; Kiseki keeps native `IbInputSimulator.dll` and `background cua` cleanly separated so users can choose the right backend per task.
 
 ## Updating and service ownership
 

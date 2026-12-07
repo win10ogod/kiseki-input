@@ -152,15 +152,24 @@ CaptureResult capture_desktop_bmp_gdi_fallback(const std::filesystem::path& outp
     });
 
     const HGDIOBJ old_bitmap = SelectObject(memory_dc, bitmap);
-    auto restore_bitmap = make_scope_exit([memory_dc, old_bitmap]() noexcept {
-        if (old_bitmap != nullptr) {
-            SelectObject(memory_dc, old_bitmap);
-        }
-    });
-
+    if (old_bitmap == nullptr || old_bitmap == HGDI_ERROR) {
+        return fail_capture(output_path, "SelectObject failed in GDI fallback");
+    }
     const BOOL copied = BitBlt(memory_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY | CAPTUREBLT);
+    // Win32 requires deselecting the HBITMAP from memory_dc before calling GetDIBits.
+    SelectObject(memory_dc, old_bitmap);
 
-    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U);
+    if (!copied) {
+        return fail_capture(output_path, "BitBlt failed in GDI fallback");
+    }
+
+    const std::uint64_t byte_count =
+        static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ULL;
+    if (byte_count > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) - 54ULL) {
+        return fail_capture(output_path, "virtual screen dimensions exceed supported bitmap size");
+    }
+
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(byte_count));
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = width;
@@ -169,16 +178,24 @@ CaptureResult capture_desktop_bmp_gdi_fallback(const std::filesystem::path& outp
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
 
-    const int lines = copied ? GetDIBits(memory_dc, bitmap, 0, static_cast<UINT>(height), pixels.data(), &info, DIB_RGB_COLORS) : 0;
-
-    if (!copied) {
-        return fail_capture(output_path, "BitBlt failed in GDI fallback");
-    }
+    const int lines = GetDIBits(memory_dc, bitmap, 0, static_cast<UINT>(height), pixels.data(), &info, DIB_RGB_COLORS);
     if (lines != height) {
         return fail_capture(output_path, "GetDIBits failed in GDI fallback");
     }
 
-    return write_bgra_image(output_path, width, height, pixels);
+    auto result = write_bgra_image(output_path, width, height, pixels);
+    if (result.ok) {
+        result.coordinates = CaptureCoordinates{
+            .space = "windows-virtual-screen",
+            .origin_x = static_cast<double>(left),
+            .origin_y = static_cast<double>(top),
+            .width = static_cast<double>(width),
+            .height = static_cast<double>(height),
+            .pixels_per_unit_x = 1.0,
+            .pixels_per_unit_y = 1.0,
+        };
+    }
+    return result;
 }
 
 bool rotated_dimensions(UINT src_width, UINT src_height, DXGI_MODE_ROTATION rotation, UINT& dst_width, UINT& dst_height, std::string& error) {
@@ -327,7 +344,19 @@ public:
             error.clear();
             if (capture_frame_locked(frame, error, reset_needed)) {
                 if (contains_visible_bgr(frame.bgra)) {
-                    return write_bgra_image(output_path, frame.width, frame.height, frame.bgra);
+                    auto written = write_bgra_image(output_path, frame.width, frame.height, frame.bgra);
+                    if (written.ok) {
+                        written.coordinates = CaptureCoordinates{
+                            .space = "windows-virtual-screen",
+                            .origin_x = static_cast<double>(frame.left),
+                            .origin_y = static_cast<double>(frame.top),
+                            .width = static_cast<double>(frame.width),
+                            .height = static_cast<double>(frame.height),
+                            .pixels_per_unit_x = 1.0,
+                            .pixels_per_unit_y = 1.0,
+                        };
+                    }
+                    return written;
                 }
 
                 // Some desktop-duplication sessions can successfully return a frame whose

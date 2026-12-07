@@ -7,6 +7,12 @@
 #ifdef __APPLE__
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
 #endif
 
 namespace kiseki::platform::permissions {
@@ -14,14 +20,32 @@ namespace kiseki::platform::permissions {
 namespace {
 
 #ifdef __APPLE__
-void open_settings_url(const char* url) {
-    std::string command = "open '";
-    command += url;
-    command += "' >/dev/null 2>&1";
-    static_cast<void>(std::system(command.c_str()));
+bool open_settings_url(const char* url) {
+    char* const argv[] = {
+        const_cast<char*>("/usr/bin/open"),
+        const_cast<char*>(url),
+        nullptr,
+    };
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return false;
+    }
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    pid_t pid = 0;
+    const int launched = posix_spawn(&pid, "/usr/bin/open", &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (launched != 0) {
+        return false;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-std::string permission_message(const char* name, bool granted, bool prompt, bool open_settings) {
+std::string permission_message(const char* name, bool granted, bool prompt, bool open_settings, bool opened) {
     std::string message = "macOS ";
     message += name;
     message += " permission: ";
@@ -30,7 +54,7 @@ std::string permission_message(const char* name, bool granted, bool prompt, bool
         message += "; prompt requested";
     }
     if (!granted && open_settings) {
-        message += "; System Settings opened";
+        message += opened ? "; System Settings opened" : "; failed to open System Settings";
     }
     if (!granted) {
         message += "; rerun from the same GUI app/terminal after approving";
@@ -59,9 +83,9 @@ PermissionStatus macos_screen_recording_status(bool prompt, bool open_settings) 
     if (prompted) {
         granted = CGRequestScreenCaptureAccess();
     }
-    const bool opened = !granted && open_settings;
-    if (opened) {
-        open_settings_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+    bool opened = false;
+    if (!granted && open_settings) {
+        opened = open_settings_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
     }
     return PermissionStatus{
         .supported = true,
@@ -69,7 +93,7 @@ PermissionStatus macos_screen_recording_status(bool prompt, bool open_settings) 
         .granted = granted,
         .prompted = prompted,
         .settings_opened = opened,
-        .message = permission_message("Screen Recording", granted, prompt, open_settings),
+        .message = permission_message("Screen Recording", granted, prompt, open_settings, opened),
     };
 #else
     (void)prompt;
@@ -97,9 +121,9 @@ PermissionStatus macos_accessibility_status(bool prompt, bool open_settings) {
             CFRelease(options);
         }
     }
-    const bool opened = !granted && open_settings;
-    if (opened) {
-        open_settings_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+    bool opened = false;
+    if (!granted && open_settings) {
+        opened = open_settings_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
     }
     return PermissionStatus{
         .supported = true,
@@ -107,7 +131,7 @@ PermissionStatus macos_accessibility_status(bool prompt, bool open_settings) {
         .granted = granted,
         .prompted = prompted,
         .settings_opened = opened,
-        .message = permission_message("Accessibility", granted, prompt, open_settings),
+        .message = permission_message("Accessibility", granted, prompt, open_settings, opened),
     };
 #else
     (void)prompt;
