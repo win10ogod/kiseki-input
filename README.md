@@ -1,6 +1,6 @@
 # Kiseki Input
 
-[English](README.md) | [繁體中文](README.zh-TW.md) | [Security Policy](SECURITY.md) | [Install Guide](docs/install.md) | [CUA Guide](docs/cua.md) | [Roadmap](docs/roadmap.md)
+[English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Security Policy](SECURITY.md) | [Install Guide](docs/install.md) | [CUA Guide](docs/cua.md) | [Roadmap](docs/roadmap.md)
 
 **A fast, local-first native C++ desktop automation CLI built for AI agents and developers.**
 
@@ -112,6 +112,7 @@ kiseki config-ui
 - **Operational actions are CLI-only.** The WebUI edits configuration and inspects local teaching bundles via the browser File API; it cannot trigger input, capture, notifications, daemon actions, or process launches.
 - **Game-class programs:** Game-class programs support targeted high-speed screenshot where available; background keyboard/mouse only works for targets that accept system window messages or public automation interfaces.
 - **Driver input is not a bypass.** Optional `IbInputSimulator.dll` support on Windows follows the limits of the installed driver, OS session, UIPI boundary, and target application. See [docs/roadmap.md](docs/roadmap.md) for the Windows driver-level input architecture and ecosystem comparison (including Microsoft VHF / UMDF2 and signed `uiAccess`).
+- **Screenshot formats & coordinates:** Screenshots are system-level captures written as PNG or BMP according to the output extension (D3D11/GDI/`PrintWindow` on Windows, X11 `XGetImage` or XDG Desktop Portal on Linux, ScreenCaptureKit on macOS). See [screenshot files and coordinates](docs/native-input.md#screenshot-files-and-coordinates).
 
 ---
 
@@ -144,7 +145,8 @@ kiseki config-ui [--host 127.0.0.1] [--port 8787] [--allow-non-loopback]
 kiseki capabilities
 kiseki doctor
 kiseki modes [--json]
-kiseki permissions macos screen-recording|accessibility [--prompt] [--open-settings]
+kiseki permissions macos screen-recording [--prompt] [--open-settings] [--json]
+kiseki permissions macos accessibility [--prompt] [--open-settings] [--json]
 
 # Discover targets and inspect UI structure
 kiseki target list [--target-title <text>|--target-pid <pid>|--target-window-id <id>]
@@ -156,11 +158,17 @@ kiseki screenshot desktop|window|burst|window-burst ...
 kiseki input key|combo|text|mouse|drag|sequence ...
 
 # Background and isolated operation
-kiseki background window screenshot|text|key|mouse|drag [target selector] ...
-kiseki background desktop start|launch|screenshot|text|key|mouse|stop ...
+kiseki background window screenshot [target selector] --output window.png
+kiseki background window text|key|mouse|drag [target selector] ...
+kiseki background desktop start|status|launch|screenshot|text|key|mouse|stop ...
 kiseki background cua setup|status|update|tools|describe|call|driver ...
 kiseki background cua launch|windows|state|screenshot|click|text|key|hotkey|drag|draw ...
-kiseki background cua feedback status|enable|motion|style|preset ...
+kiseki background cua feedback status|enable|disable|motion|preset ...
+kiseki background cua browser state|prepare|navigate|click|type|dialog|upload|download|pointer|select --json ...
+kiseki background cua session start|get|list|end ...
+kiseki background cua visual-regions|theme --json ...
+kiseki background cua guide|health --json ...
+kiseki background cua recording|extension|cursor-theme|cursor|manifest|doctor|skills|history|perception|config -- ...
 
 # Repeatable workflows, teaching bundles, and heartbeat daemon
 kiseki macro validate|run --file macro.json
@@ -261,6 +269,10 @@ ctest --test-dir build --output-on-failure
 - On Windows, pass `-DKISEKI_IBINPUTSIMULATOR_SOURCE=<path>` and `-DKISEKI_VCPKG_ROOT=<path>` to build and bundle `IbInputSimulator.dll` alongside `kiseki.exe`.
 
 ---
+
+## License
+
+Kiseki Input's own source code is released under the [MIT License](LICENSE). The MIT License covers Kiseki Input only: it does not cover the third-party components it is built with or can drive, which keep their own licenses. Build-time dependencies (CLI11, nlohmann/json, cpp-httplib, Catch2) and the optional `IbInputSimulator.dll` are listed in [cmake/PackageNotices.txt](cmake/PackageNotices.txt), and their license files are installed under `share/kiseki/licenses`. Cua Driver is a separate program installed from its own official installer under its own terms; see [cua.ai](https://cua.ai).
 
 ## Credits
 

@@ -12,6 +12,10 @@
 
 #include "core/config/config_store.hpp"
 
+#ifdef __APPLE__
+#include "platform/notification/mac_notification.hpp"
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -151,23 +155,7 @@ OperationResult notify_once(const std::string& message) {
     }
     return ok("notification shown");
 #elif defined(__APPLE__)
-    const int code = spawn_and_wait(
-        "/usr/bin/osascript",
-        {
-            "/usr/bin/osascript",
-            "-e",
-            "on run argv",
-            "-e",
-            "display notification (item 1 of argv) with title \"Kiseki Input\"",
-            "-e",
-            "end run",
-            "--",
-            message,
-        });
-    if (code != 0) {
-        return fail("macOS notification via osascript failed");
-    }
-    return ok("notification shown");
+    return notify_once_macos(message);
 #else
     const std::string binary = find_absolute_executable("notify-send");
     if (binary.empty()) {

@@ -1,10 +1,8 @@
-# Recording lifecycle
+# Recording Lifecycle (Step-by-Step)
 
-Use the intended native host/executable. For Windows operation from WSL, use the Windows executable. Native macOS GUI capture/input may need the same authorized GUI Terminal/app that will run Kiseki; SSH shell capability alone does not settle GUI permission. For Linux, establish the actual X11 or Wayland/portal session and inspect native-event/fallback warnings.
+Use the native executable for the host being recorded (WSL → Windows `.exe`; macOS/Linux → native binary on that GUI host).
 
-## Start a new demonstration
-
-Create new paths for this run; do not delete an existing bundle or recorder state to make an example work. Bash example from the repository root, with `kiseki_exe` already set to the selected executable:
+## Step 1: Start a New Recording (Fresh Paths Every Time)
 
 ```bash
 mkdir -p artifacts/teach
@@ -13,13 +11,16 @@ state_file="${bundle}.state.json"
 "$kiseki_exe" teach record --output "$bundle" --state-file "$state_file" --title "Task demonstration" --text "The user's actual goal"
 ```
 
-`--state-file` is a repo-supported control option intentionally hidden from ordinary help. It lets concurrent tasks use distinct recorder state. Save these paths and the returned worker PID/log. Do not use someone else's active state file. This helper workflow follows the current `kiseki-teach-active-recording` schema v1 in `src/platform/teach/recording.cpp`.
+Rules:
+- Save `$bundle`, `$state_file`, and the returned worker PID/log. Never reuse or delete another task's active state file.
+- `--state-file` is a supported control option (hidden from ordinary `--help`) following `kiseki-teach-active-recording` schema v1.
+- Default `--duration-ms` is `0` (record until stopped). Set `--duration-ms` only when a maximum bound or smoke test is requested.
+- `--event-poll-ms` controls queue draining / fallback polling, not native OS hook rate.
+- Starting `teach record` only launches the detached worker; the bundle is **not** complete until finalized in Step 2.
 
-The default duration is 0: record until stopped. Set `--duration-ms` only when the user wants a maximum duration or a specifically bounded smoke test. Keep requested frame/event settings; `--event-poll-ms` controls queue draining and fallback polling, not the native event sampling rate.
+---
 
-Let the requested human demonstration or authorized test run. A successful start only establishes that the detached worker started; it does not finalize a bundle.
-
-## Status and stop
+## Step 2: Check Status, Stop Safely, and Validate
 
 ```bash
 python3 skills/kiseki-teach-recording/scripts/recording_control.py status --state-file "$state_file" --bundle "$bundle"
@@ -27,24 +28,30 @@ python3 skills/kiseki-teach-recording/scripts/recording_control.py stop --state-
 python3 skills/kiseki-teach-recording/scripts/validate_bundle.py "$bundle"
 ```
 
-`active-state-present` means the matching state exists, not that worker liveness has been proven. `stop-requested` may still be flushing events/images. Check its log and native PID if progress is uncertain. `finalized` detects completed output and absent active state; run the bundle validator afterward for structural checks. An incomplete bundle is preserved for diagnosis.
+State meanings (`recording_control.py` JSON `state` field):
 
-The helper only writes the stop file specified by a matching state. A missing/malformed state, a different bundle, or a pending stop is not a reason to delete state, restart recording, or use the public toggle as an unconditional stop. If an automatic duration already ended the run, the helper reports finalization without starting another one.
+| `state` value | Meaning | Next step |
+| --- | --- | --- |
+| `active-state-present` | Matching state file exists (not yet stopped) | Wait for demo to finish, then run `recording_control.py stop` |
+| `stop-requested` | Stop file exists; worker may still be flushing | Check worker log/PID, repeat `status` or `stop --wait-ms 15000` |
+| `finalized` | Active state gone and bundle completed | Run `validate_bundle.py "$bundle"` |
+| `bundle-incomplete` / error | Missing or mismatched state | Inspect log and files; **NEVER** delete state or run `teach record` as a stop |
 
-## Optional annotation and media
+---
 
-Use an existing frame/event index from the validated bundle:
+## Step 3: Optional Annotation & Audio Transcription
+
+Run ONLY when requested by the task (never create placeholder media or transcripts):
 
 ```bash
+# Annotate an existing frame or event index from the validated bundle
 "$kiseki_exe" teach annotate --session "$bundle" --frame-index 0 --text "Describe the verified state in this frame"
-```
 
-For an existing audio attachment, first look for a usable transcript. If transcription is needed, inspect `teach transcribe --help` and the configured/local model. The default tool can download `Systran/faster-whisper-large-v3` into `vendor/models/Systran/faster-whisper-large-v3` if missing; this is not a prerequisite for text-only demonstrations or bundle inspection.
-
-```bash
+# Transcribe a real audio file (optional; --no-download keeps it offline)
 "$kiseki_exe" teach transcribe --audio-file "$audio_file" --output "$bundle/media/transcript.json"
 ```
 
-An independently generated transcript is not automatically attached to an already finalized manifest. Preserve it as a named supporting artifact or attach it through the task's intended bundle workflow; do not claim that creating the file changed `manifest.media`.
-
-If real video is supplied, inspect the extraction index/warnings when enabled. No full-video analysis is required when action/keyframe evidence answers the task. During macOS recording plus native probe tests, use probe `--skip-capture`; run its separate four-corner screenshot check afterward.
+Notes:
+- Creating a transcript file after finalization does **not** automatically edit `manifest.media`; report it accurately as a supporting artifact unless re-attached through the bundle workflow.
+- The default transcriber downloads `Systran/faster-whisper-large-v3` into `vendor/models/Systran/faster-whisper-large-v3` only when missing and allowed; text-only bundles and bundle inspection never need it.
+- During macOS recording + native probe tests, pass `--skip-capture` to the probe and run its separate four-corner screenshot check afterward.

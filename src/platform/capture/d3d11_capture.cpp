@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-#include "platform/capture/bitmap_writer.hpp"
+#include "platform/capture/image_writer.hpp"
 
 namespace kiseki::platform::capture {
 namespace {
@@ -183,7 +183,7 @@ CaptureResult capture_desktop_bmp_gdi_fallback(const std::filesystem::path& outp
         return fail_capture(output_path, "GetDIBits failed in GDI fallback");
     }
 
-    auto result = write_bgra_bmp(output_path, width, height, pixels);
+    auto result = write_bgra_image(output_path, width, height, pixels);
     if (result.ok) {
         result.coordinates = CaptureCoordinates{
             .space = "windows-virtual-screen",
@@ -344,7 +344,7 @@ public:
             error.clear();
             if (capture_frame_locked(frame, error, reset_needed)) {
                 if (contains_visible_bgr(frame.bgra)) {
-                    auto written = write_bgra_bmp(output_path, frame.width, frame.height, frame.bgra);
+                    auto written = write_bgra_image(output_path, frame.width, frame.height, frame.bgra);
                     if (written.ok) {
                         written.coordinates = CaptureCoordinates{
                             .space = "windows-virtual-screen",

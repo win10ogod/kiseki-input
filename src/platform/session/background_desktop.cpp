@@ -513,6 +513,81 @@ std::filesystem::path default_state_directory() {
 #endif
 }
 
+BackgroundDesktopStatus background_desktop_status(const BackgroundDesktopStatusOptions& options) {
+    BackgroundDesktopStatus status;
+    status.display = options.display;
+    const auto unsupported = unsupported_message();
+    if (!unsupported.empty()) {
+        status.state = "unsupported";
+        status.message = unsupported;
+        return status;
+    }
+    status.supported = true;
+    if (!valid_display(options.display)) {
+        status.state = "invalid-display";
+        status.message = "background desktop display must look like :99";
+        return status;
+    }
+
+#ifndef _WIN32
+    const auto state_dir = state_directory_or_default(options.state_directory);
+    status.pid_file = pid_file_for(state_dir, options.display);
+    const auto auth_file = auth_file_for(state_dir, options.display);
+    const auto meta = read_pid_file(status.pid_file);
+    if (meta) {
+        status.pid = static_cast<long long>(meta->pid);
+        status.process_alive = (kill(meta->pid, 0) == 0 || errno == EPERM);
+        if (status.process_alive) {
+            if (const auto identity = read_proc_identity(meta->pid)) {
+                status.process_name = identity->first;
+            }
+        }
+    }
+
+#ifdef KISEKI_HAS_X11
+    {
+        ScopedDisplay scoped{options.display, auth_file};
+        if (Display* xdisplay = XOpenDisplay(options.display.c_str())) {
+            const int screen = DefaultScreen(xdisplay);
+            status.display_reachable = true;
+            status.width = DisplayWidth(xdisplay, screen);
+            status.height = DisplayHeight(xdisplay, screen);
+            status.depth = DefaultDepth(xdisplay, screen);
+            XCloseDisplay(xdisplay);
+        }
+    }
+#endif
+
+    const bool owned = meta && process_alive_matching(*meta);
+    if (owned && status.display_reachable) {
+        status.state = "running";
+        status.message = "background desktop " + options.display + " is running (Xvfb pid " +
+                         std::to_string(status.pid) + ")";
+    } else if (owned) {
+        status.state = "unresponsive";
+        status.message = "Xvfb pid " + std::to_string(status.pid) + " is alive but display " + options.display +
+                         " does not accept connections";
+    } else if (meta) {
+        status.state = "stale-pid-file";
+        status.message = "pid file " + status.pid_file.string() + " names pid " + std::to_string(status.pid) +
+                         (status.process_alive ? ", which is now '" + status.process_name + "', not Xvfb"
+                                               : ", which is not running");
+    } else if (status.display_reachable) {
+        status.state = "foreign-server";
+        status.message = "an X server answers on " + options.display +
+                         " but it was not started by kiseki background desktop start with this state directory";
+    } else {
+        status.state = "not-running";
+        status.message = "background desktop " + options.display + " is not running";
+    }
+    return status;
+#else
+    status.state = "unsupported";
+    status.message = unsupported;
+    return status;
+#endif
+}
+
 OperationResult start_background_desktop(const BackgroundDesktopStartOptions& options) {
     if (!valid_display(options.display)) {
         return fail("background desktop display must look like :99 (positive display number, not :0)");
@@ -690,17 +765,21 @@ OperationResult stop_background_desktop(const BackgroundDesktopStopOptions& opti
         std::filesystem::remove(auth_file, error_code);
         return ok("background desktop was not running on " + options.display);
     }
-    if (process_alive_matching(*meta)) {
-        if (kill(meta->pid, SIGTERM) != 0 && errno != ESRCH) {
-            return fail(std::string{"failed to stop Xvfb: "} + std::strerror(errno));
+    if (!process_alive_matching(*meta)) {
+        std::filesystem::remove(pid_file, error_code);
+        std::filesystem::remove(auth_file, error_code);
+        return ok("background desktop was not running on " + options.display + "; removed stale pid file " +
+                  pid_file.string() + " (pid " + std::to_string(meta->pid) + " is not a running Xvfb)");
+    }
+    if (kill(meta->pid, SIGTERM) != 0 && errno != ESRCH) {
+        return fail(std::string{"failed to stop Xvfb: "} + std::strerror(errno));
+    }
+    if (!wait_until_process_exits(*meta, 20, std::chrono::milliseconds{50})) {
+        if (process_alive_matching(*meta) && kill(meta->pid, SIGKILL) != 0 && errno != ESRCH) {
+            return fail(std::string{"failed to force-stop Xvfb: "} + std::strerror(errno));
         }
         if (!wait_until_process_exits(*meta, 20, std::chrono::milliseconds{50})) {
-            if (process_alive_matching(*meta) && kill(meta->pid, SIGKILL) != 0 && errno != ESRCH) {
-                return fail(std::string{"failed to force-stop Xvfb: "} + std::strerror(errno));
-            }
-            if (!wait_until_process_exits(*meta, 20, std::chrono::milliseconds{50})) {
-                return fail("Xvfb did not exit after stop request");
-            }
+            return fail("Xvfb did not exit after stop request");
         }
     }
     std::filesystem::remove(pid_file, error_code);
@@ -801,11 +880,19 @@ CaptureResult screenshot_background_desktop(const BackgroundDesktopScreenshotOpt
     }
 
 #ifndef _WIN32
+    // Capture only the isolated display with its private Xauthority cookie: never
+    // fall back to $DISPLAY or the Wayland portal, which would capture the real desktop.
     ScopedDisplay display{options.display, auth_file_for(default_state_directory(), options.display)};
     if (!display.active()) {
         return fail_capture(options.output_path, "failed to select background DISPLAY");
     }
-    return kiseki::platform::capture::capture_desktop_bmp(options.output_path);
+    auto result = kiseki::platform::capture::capture_x11_display_image(options.display, options.output_path);
+    if (!result.ok && result.error.rfind("XOpenDisplay failed", 0) == 0) {
+        result.error = "background desktop " + options.display + " is not reachable: " + result.error +
+                       "; check `kiseki background desktop status --display " + options.display +
+                       "` or start it with `kiseki background desktop start --display " + options.display + "`";
+    }
+    return result;
 #else
     return fail_capture(options.output_path, unsupported);
 #endif

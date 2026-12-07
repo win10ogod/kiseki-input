@@ -17,8 +17,9 @@ install(DIRECTORY skills/ DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/skills COM
 install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/docs COMPONENT Runtime
     PATTERN "superpowers" EXCLUDE PATTERN "install.html" EXCLUDE)
 install(FILES tools/teach_transcribe.py DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/tools COMPONENT Runtime)
-install(FILES README.md README.zh-TW.md SECURITY.md AGENTS.md DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki COMPONENT Runtime)
+install(FILES README.md README.zh-TW.md README.zh-CN.md SECURITY.md AGENTS.md DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki COMPONENT Runtime)
 install(FILES docs/install.html DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki COMPONENT Runtime)
+install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/licenses RENAME Kiseki-Input-MIT.txt COMPONENT Runtime)
 install(FILES "${cli11_SOURCE_DIR}/LICENSE" DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/licenses RENAME CLI11.txt COMPONENT Runtime)
 install(FILES "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT" DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/licenses RENAME nlohmann-json.txt COMPONENT Runtime)
 install(FILES "${cpp_httplib_SOURCE_DIR}/LICENSE" DESTINATION ${CMAKE_INSTALL_DATADIR}/kiseki/licenses RENAME cpp-httplib.txt COMPONENT Runtime)

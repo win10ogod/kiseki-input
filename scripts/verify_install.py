@@ -19,7 +19,7 @@ def main():
                 share / "README.md", share / "README.zh-TW.md", share / "SECURITY.md",
                 share / "tools/teach_transcribe.py",
                 share / "skills/kiseki-project/SKILL.md", share / "skills/kiseki-teach-recording/SKILL.md",
-                share / "licenses/CLI11.txt", share / "licenses/nlohmann-json.txt", share / "licenses/cpp-httplib.txt"]
+                share / "licenses/Kiseki-Input-MIT.txt", share / "licenses/CLI11.txt", share / "licenses/nlohmann-json.txt", share / "licenses/cpp-httplib.txt"]
     for path in required:
         if not path.is_file():
             raise RuntimeError(f"installed file is missing: {path}")

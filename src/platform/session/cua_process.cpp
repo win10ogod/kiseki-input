@@ -1,11 +1,14 @@
 #include "platform/session/cua_process.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <cwchar>
 #include <stdexcept>
+#include <vector>
 #include <system_error>
 
 #ifdef _WIN32
@@ -90,10 +93,47 @@ std::wstring quote_argument(const std::string& argument) {
 bool has_path_separator(const std::wstring& value) {
     return value.find(L'\\') != std::wstring::npos || value.find(L'/') != std::wstring::npos;
 }
+
+// The inherited environment with the overrides applied, as a sorted CREATE_UNICODE_ENVIRONMENT block.
+std::wstring environment_block(const EnvironmentOverrides& overrides) {
+    std::vector<std::wstring> entries;
+    if (auto* block = GetEnvironmentStringsW()) {
+        for (auto* entry = block; *entry; entry += std::wcslen(entry) + 1) entries.emplace_back(entry);
+        FreeEnvironmentStringsW(block);
+    }
+    // Names are case-insensitive; per-drive entries such as "=C:=C:\\" keep their leading '='.
+    const auto name_of = [](const std::wstring& entry) { return entry.substr(0, entry.find(L'=', 1)); };
+    const auto compare = [](const std::wstring& left, const std::wstring& right) {
+        return CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(), static_cast<int>(right.size()), TRUE);
+    };
+    for (const auto& [name, value] : overrides) {
+        const auto key = wide(name);
+        std::erase_if(entries, [&](const std::wstring& entry) { return compare(name_of(entry), key) == CSTR_EQUAL; });
+        entries.push_back(key + L"=" + wide(value));
+    }
+    std::sort(entries.begin(), entries.end(), [&](const std::wstring& left, const std::wstring& right) {
+        return compare(name_of(left), name_of(right)) == CSTR_LESS_THAN;
+    });
+    std::wstring result;
+    for (const auto& entry : entries) { result += entry; result.push_back(L'\0'); }
+    result.push_back(L'\0');
+    return result;
+}
+#else
+std::vector<std::string> environment_entries(const EnvironmentOverrides& overrides) {
+    std::vector<std::string> entries;
+    for (char** entry = environ; entry && *entry; ++entry) {
+        const std::string text{*entry};
+        const auto name = text.substr(0, text.find('='));
+        if (std::none_of(overrides.begin(), overrides.end(), [&](const auto& item) { return item.first == name; })) entries.push_back(text);
+    }
+    for (const auto& [name, value] : overrides) entries.push_back(name + "=" + value);
+    return entries;
+}
 #endif
 
 ProcessResult launch(const std::vector<std::string>& args, const std::filesystem::path& input,
-    const std::filesystem::path& output, const std::filesystem::path& error, bool wait) {
+    const std::filesystem::path& output, const std::filesystem::path& error, bool wait, const EnvironmentOverrides& environment = {}) {
     if (args.empty()) return {2, "", "empty process command"};
     for (const auto& arg : args) {
         if (arg.find('\0') != std::string::npos) {
@@ -144,7 +184,9 @@ ProcessResult launch(const std::vector<std::string>& args, const std::filesystem
     std::wstring command;
     for (const auto& arg : args) { if (!command.empty()) command += L' '; command += quote_argument(arg); }
     PROCESS_INFORMATION process{};
-    DWORD creation_flags = CREATE_NO_WINDOW | (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    auto block = environment.empty() ? std::wstring{} : environment_block(environment);
+    DWORD creation_flags = CREATE_NO_WINDOW | (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0) |
+                           (block.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT);
     if (!wait) {
         creation_flags |= CREATE_NEW_PROCESS_GROUP;
     }
@@ -155,9 +197,9 @@ ProcessResult launch(const std::vector<std::string>& args, const std::filesystem
         nullptr,
         TRUE,
         creation_flags,
+        block.empty() ? nullptr : block.data(),
         nullptr,
-        nullptr,
-        has_attr_list ? &startup.StartupInfo : reinterpret_cast<LPSTARTUPINFOW>(&startup.StartupInfo),
+        &startup.StartupInfo,
         &process) != FALSE;
     const auto launch_error = GetLastError();
     if (has_attr_list) {
@@ -258,24 +300,24 @@ ProcessResult launch(const std::vector<std::string>& args, const std::filesystem
     if (!setup) setup = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, error.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     pid_t pid = 0;
     const bool absolute_exec = !args.front().empty() && args.front().front() == '/';
+    auto entries = environment.empty() ? std::vector<std::string>{} : environment_entries(environment);
+    std::vector<char*> envp;
+    for (auto& entry : entries) envp.push_back(entry.data());
+    envp.push_back(nullptr);
+    char* const* spawn_env = environment.empty() ? environ : envp.data();
     const int launched = setup
         ? setup
         : (absolute_exec
-            ? posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), environ)
-            : posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ));
+            ? posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), spawn_env)
+            : posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), spawn_env));
     posix_spawn_file_actions_destroy(&actions);
     if (launched != 0) return {2, "", "cannot launch " + args.front() + ": " + std::strerror(launched)};
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) return {2, "", "cannot wait for " + args.front() + ": " + std::strerror(errno)};
     }
-    if (WIFEXITED(status)) {
-        return {WEXITSTATUS(status), "", ""};
-    }
-    if (WIFSIGNALED(status)) {
-        return {128 + WTERMSIG(status), "", "process terminated by signal " + std::to_string(WTERMSIG(status))};
-    }
-    return {2, "", ""};
+    // A process ended by a signal reports 128 + signal, as shells do.
+    return {WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 2, "", ""};
 #endif
 }
 }
@@ -304,7 +346,7 @@ std::string environment_text(const char* name) {
 #endif
 }
 
-ProcessResult run_process(const std::vector<std::string>& arguments, const std::string& input) {
+ProcessResult run_process(const std::vector<std::string>& arguments, const std::string& input, const EnvironmentOverrides& environment) {
     try {
         TemporaryDirectory temp;
         const auto stdin_path = temp.path / "stdin";
@@ -328,7 +370,7 @@ ProcessResult run_process(const std::vector<std::string>& arguments, const std::
         stream.close();
         if (!stream) return {2, "", "cannot write CUA process input"};
 #endif
-        auto result = launch(arguments, stdin_path, temp.path / "stdout", temp.path / "stderr", true);
+        auto result = launch(arguments, stdin_path, temp.path / "stdout", temp.path / "stderr", true, environment);
         result.output = read_file(temp.path / "stdout");
         result.error += read_file(temp.path / "stderr");
         return result;

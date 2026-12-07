@@ -1,6 +1,6 @@
 # Kiseki Input（奇蹟輸入）
 
-[English](README.md) | [繁體中文](README.zh-TW.md) | [安全性說明](SECURITY.md) | [安裝指南](docs/install.md) | [CUA 整合](docs/cua.md) | [開發路線圖](docs/roadmap.md)
+[English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [安全性說明](SECURITY.md) | [安裝指南](docs/install.md) | [CUA 整合](docs/cua.md) | [開發路線圖](docs/roadmap.md)
 
 **專為 AI Agent 與開發者打造的本地優先原生 C++ 桌面自動化 CLI。**
 
@@ -213,6 +213,10 @@ ctest --test-dir build --output-on-failure
 - Windows 若要同時建置並打包 `IbInputSimulator.dll`，請加上 `-DKISEKI_IBINPUTSIMULATOR_SOURCE=<路徑>` 與 `-DKISEKI_VCPKG_ROOT=<路徑>`。
 
 ---
+
+## 授權條款
+
+Kiseki Input 自身的原始碼以 [MIT 授權條款](LICENSE) 釋出。MIT 授權條款僅涵蓋 Kiseki Input 本身，不含第三方相依元件（列於 [cmake/PackageNotices.txt](cmake/PackageNotices.txt)，安裝於 `share/kiseki/licenses`）及獨立安裝的 Cua Driver（見 [cua.ai](https://cua.ai)）。
 
 ## 致謝
 
