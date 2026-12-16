@@ -188,15 +188,13 @@ void write_json_file(const std::filesystem::path& path, const nlohmann::json& js
     write_text_file(path, json.dump(2) + "\n");
 }
 
+// The files every recording writes. One of them in the output directory belongs to another recording or to the user.
 void require_unused_output(const std::filesystem::path& directory) {
     for (const char* name : {"manifest.json", "events.jsonl", "annotations.json", "frames.json",
-                             "actions.json", "timeline.json", "SKILL.md", "keyframes", "video_keyframes"}) {
-        const auto path = directory / name;
-        const auto status = std::filesystem::symlink_status(path);
-        if (!std::filesystem::exists(status)) continue;
-        if (std::filesystem::is_directory(status) && std::filesystem::is_empty(path) &&
-            (path.filename() == "keyframes" || path.filename() == "video_keyframes")) continue;
-        throw std::runtime_error{"teach record would overwrite " + path_to_utf8(path)};
+                             "actions.json", "timeline.json", "SKILL.md"}) {
+        if (std::filesystem::exists(std::filesystem::symlink_status(directory / name)))
+            throw std::runtime_error{"teach record would overwrite " + path_to_utf8(directory / name) +
+                                     "; choose a new --output directory"};
     }
 }
 
@@ -1501,7 +1499,7 @@ nlohmann::json extract_video_keyframes(
 std::filesystem::path bundle_file(const std::filesystem::path& root, std::string name) {
     std::replace(name.begin(), name.end(), '\\', '/');
     const auto relative = utf8_to_path(name);
-    if (relative.empty() || relative.has_root_path() || name.find('\0') != std::string::npos)
+    if (relative.empty() || relative.has_root_path())
         throw std::runtime_error{"invalid recording file path: " + name};
     auto path = root;
     for (const auto& component : relative) {
@@ -1510,6 +1508,13 @@ std::filesystem::path bundle_file(const std::filesystem::path& root, std::string
             throw std::runtime_error{"invalid recording file path: " + name};
     }
     return path;
+}
+
+std::ifstream open_bundle_file(const std::filesystem::path& path) {
+    std::ifstream file{path, std::ios::binary};
+    if (!file)
+        throw std::runtime_error{"cannot read " + path_to_utf8(path) + "; annotate a finished recording"};
+    return file;
 }
 
 nlohmann::json read_annotations(const std::filesystem::path& path) {
@@ -1568,7 +1573,6 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
 
     try {
         ensure_private_dir(output_directory);
-        require_unused_output(output_directory);
         ensure_private_dir(output_directory / "keyframes");
         remove_file_if_exists(stop_file);
 
@@ -1881,25 +1885,20 @@ OperationResult add_text_annotation(const AnnotateOptions& options) {
             manifest = nlohmann::json::parse(std::ifstream{manifest_path});
 
         if (options.has_frame_index) {
-            const auto frames = nlohmann::json::parse(std::ifstream{bundle_file(root, manifest.value("framesFile", "frames.json"))});
-            const auto& items = frames.at("frames").get_ref<const nlohmann::json::array_t&>();
-            if (options.frame_index < 0 || std::none_of(items.begin(), items.end(), [&](const auto& frame) {
-                    return frame.contains("index") && frame.at("index") == options.frame_index;
-                }))
-                return fail("unknown frame index");
+            auto input = open_bundle_file(bundle_file(root, manifest.value("framesFile", "frames.json")));
+            const auto frames = nlohmann::json::parse(input).at("frames");
+            if (std::none_of(frames.begin(), frames.end(),
+                             [&](const auto& frame) { return frame.at("index") == options.frame_index; }))
+                return fail("unknown frame index " + std::to_string(options.frame_index));
         }
         if (options.has_event_index) {
-            std::ifstream input{bundle_file(root, manifest.value("eventsFile", "events.jsonl"))};
+            auto input = open_bundle_file(bundle_file(root, manifest.value("eventsFile", "events.jsonl")));
             bool found = false;
-            for (std::string line; std::getline(input, line);) {
+            for (std::string line; !found && std::getline(input, line);) {
                 if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
-                const auto event = nlohmann::json::parse(line);
-                if (event.contains("index") && event.at("index") == options.event_index) {
-                    found = true;
-                    break;
-                }
+                found = nlohmann::json::parse(line).at("index") == options.event_index;
             }
-            if (options.event_index < 0 || !found) return fail("unknown event index");
+            if (!found) return fail("unknown event index " + std::to_string(options.event_index));
         }
         const auto path = bundle_file(root, manifest.value("annotationsFile", "annotations.json"));
         auto annotations = read_annotations(path);

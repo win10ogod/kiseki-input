@@ -28,7 +28,6 @@ const csrfToken = document.querySelector('meta[name="kiseki-token"]')?.content |
 
 let config = null;
 let bundleGeneration = 0;
-let transcriptGeneration = 0;
 function emptyBundle() {
   return {
     files: new Map(),
@@ -345,9 +344,7 @@ function transcriptFromJson(json) {
 }
 
 async function renderTranscript(file) {
-  const generation = ++transcriptGeneration;
-  const text = await readTextFile(file);
-  if (generation === transcriptGeneration) displayTranscript(text);
+  displayTranscript(await readTextFile(file));
 }
 
 function displayTranscript(text) {
@@ -510,7 +507,6 @@ async function loadTeachingBundle(files) {
   renderInstruction(result.instruction);
   setVideo(findFile(bundle.manifest.media?.video));
   setAudio(findFile(bundle.manifest.media?.audio));
-  ++transcriptGeneration;
   displayTranscript(result.transcript);
 
   teachTitle.textContent = bundle.manifest.title || "Recorded teaching";

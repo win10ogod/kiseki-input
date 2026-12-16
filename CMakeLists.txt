@@ -6,22 +6,9 @@ if(POLICY CMP0156)
 endif()
 
 set(KISEKI_VERSION "0.1.0" CACHE STRING "Kiseki version (release workflow uses the version tag)")
-# CMake project() and installer metadata use a numeric version. Retain the
-# full release identifier in --version and artifact names, including RCs.
+# project() and installer metadata take a numeric version; --version and the artifact names keep the prerelease suffix.
 string(REGEX REPLACE "-[0-9A-Za-z.-]+$" "" KISEKI_NUMERIC_VERSION "${KISEKI_VERSION}")
 project(KisekiInput VERSION ${KISEKI_NUMERIC_VERSION} LANGUAGES CXX)
-set(KISEKI_DISPLAY_VERSION "${KISEKI_VERSION}")
-if(DEFINED ENV{GITHUB_ACTIONS})
-    set(_release_tag "$ENV{INPUT_RELEASE_TAG}")
-    if(_release_tag STREQUAL "" AND "$ENV{GITHUB_REF_TYPE}" STREQUAL "tag")
-        set(_release_tag "$ENV{GITHUB_REF_NAME}")
-    endif()
-    if(_release_tag MATCHES "^v([0-9]+[.][0-9]+[.][0-9]+)(-[0-9A-Za-z.-]+)$")
-        if(CMAKE_MATCH_1 STREQUAL KISEKI_VERSION)
-            set(KISEKI_DISPLAY_VERSION "${KISEKI_VERSION}${CMAKE_MATCH_2}")
-        endif()
-    endif()
-endif()
 
 option(KISEKI_BUILD_TESTING "Build Kiseki tests" ON)
 option(KISEKI_BUILD_IBINPUTSIMULATOR "Build and copy IbInputSimulator.dll on Windows" ON)
@@ -102,7 +89,7 @@ target_compile_features(kiseki_core PUBLIC cxx_std_20)
 target_include_directories(kiseki_core PUBLIC src)
 target_include_directories(kiseki_core PRIVATE "${KISEKI_BUILD_INFO_DIR}")
 target_link_libraries(kiseki_core PUBLIC nlohmann_json::nlohmann_json)
-target_compile_definitions(kiseki_core PRIVATE KISEKI_VERSION="${KISEKI_DISPLAY_VERSION}")
+target_compile_definitions(kiseki_core PRIVATE KISEKI_VERSION="${KISEKI_VERSION}")
 set_target_properties(kiseki_core PROPERTIES CXX_EXTENSIONS OFF)
 
 add_library(kiseki_platform STATIC
@@ -318,14 +305,14 @@ if(BUILD_TESTING AND KISEKI_BUILD_TESTING)
     add_dependencies(kiseki_tests kiseki_cua_stub)
     target_compile_definitions(kiseki_tests PRIVATE KISEKI_CUA_STUB="$<TARGET_FILE:kiseki_cua_stub>")
     target_compile_features(kiseki_tests PRIVATE cxx_std_20)
-    target_compile_definitions(kiseki_tests PRIVATE KISEKI_TEST_VERSION="${KISEKI_DISPLAY_VERSION}")
+    target_compile_definitions(kiseki_tests PRIVATE KISEKI_TEST_VERSION="${KISEKI_VERSION}")
     target_link_libraries(kiseki_tests PRIVATE kiseki_cli kiseki_core kiseki_platform kiseki_webui Catch2::Catch2WithMain)
     target_link_libraries(kiseki_tests PRIVATE
         "$<$<PLATFORM_ID:Windows>:d3d11.lib>"
         "$<$<PLATFORM_ID:Windows>:dxgi.lib>"
     )
     set_target_properties(kiseki_tests PROPERTIES CXX_EXTENSIONS OFF)
-    catch_discover_tests(kiseki_tests)
+    catch_discover_tests(kiseki_tests PROPERTIES SKIP_RETURN_CODE 4) # Catch2 exits with 4 when a test calls SKIP
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME skill_helper_regressions

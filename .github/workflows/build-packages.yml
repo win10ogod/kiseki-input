@@ -86,7 +86,7 @@ jobs:
               echo "Release tags must be vMAJOR.MINOR.PATCH (optional -prerelease): $effective_tag" >&2
               exit 2
             fi
-            options+=("-DKISEKI_VERSION=${BASH_REMATCH[1]}")
+            options+=("-DKISEKI_VERSION=${effective_tag#v}")
           fi
           if [[ "$RUNNER_OS" == Windows ]]; then
             options+=(-A x64 "-DKISEKI_IBINPUTSIMULATOR_SOURCE=$GITHUB_WORKSPACE/dependencies/IbInputSimulator" "-DKISEKI_VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT")

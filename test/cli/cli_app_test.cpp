@@ -1877,6 +1877,20 @@ TEST_CASE("macro validation rejects invalid background targets, image extensions
     }
 }
 
+TEST_CASE("teach record refuses an output directory that already holds a file it would write") {
+    const TempConfigDirectory temp;
+    const auto dir = temp.file("session");
+    std::filesystem::create_directories(dir / "keyframes");
+    write_text(dir / "SKILL.md", "mine");
+    const auto result = run_cli({"teach", "record", "--output", dir.string(), "--state-file", temp.file("state.json").string()},
+                                temp.file("config.json"));
+    REQUIRE(result.code != 0);
+    REQUIRE(result.err.find("SKILL.md") != std::string::npos);
+    REQUIRE_FALSE(std::filesystem::exists(temp.file("state.json")));
+    std::ifstream file{dir / "SKILL.md"};
+    REQUIRE(std::string{std::istreambuf_iterator<char>{file}, {}} == "mine");
+}
+
 TEST_CASE("teach annotate checks sparse frame and event IDs before replacing the file") {
     const TempConfigDirectory temp;
     const auto dir = temp.file("session");
@@ -1896,6 +1910,11 @@ TEST_CASE("teach annotate checks sparse frame and event IDs before replacing the
     REQUIRE(entries.size() == 2);
     REQUIRE(entries[0]["frameIndex"] == 7);
     REQUIRE(entries[1]["eventIndex"] == 12);
+
+    std::filesystem::remove(dir / "frames.json"); // written when the recording finishes
+    const auto unfinished = annotate("--frame-index", "7");
+    REQUIRE(unfinished.code != 0);
+    REQUIRE(unfinished.err.find("frames.json; annotate a finished recording") != std::string::npos);
 }
 
 TEST_CASE("teach annotate follows manifest paths for frames, events and annotations") {

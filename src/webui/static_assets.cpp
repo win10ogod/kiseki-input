@@ -47,7 +47,7 @@ std::string_view index_html() {
 
           <section>
             <h2>Input Defaults</h2>
-            <p>The CLI uses explicit operation modes and --backend. Backend and background preferences below are saved for clients only.</p>
+            <p>CLI commands do not read Default backend, Linux driver or Background input enabled. Choose the mode and --backend in each command.</p>
             <label>Default backend
               <select name="input.defaultBackend">
                 <option value="background-window">background-window</option>
@@ -68,7 +68,7 @@ std::string_view index_html() {
             <label>Windows driver argument
               <input name="input.windowsDriverArgument" autocomplete="off" placeholder="DD DLL path or MouClassInputInjection process id">
             </label>
-            <label>Linux driver preference
+            <label>Linux driver
               <select name="input.linuxDriver">
                 <option>uinput</option>
               </select>
@@ -492,7 +492,6 @@ const csrfToken = document.querySelector('meta[name="kiseki-token"]')?.content |
 
 let config = null;
 let bundleGeneration = 0;
-let transcriptGeneration = 0;
 function emptyBundle() {
   return {
     files: new Map(),
@@ -810,9 +809,7 @@ function transcriptFromJson(json) {
 }
 
 async function renderTranscript(file) {
-  const generation = ++transcriptGeneration;
-  const text = await readTextFile(file);
-  if (generation === transcriptGeneration) displayTranscript(text);
+  displayTranscript(await readTextFile(file));
 }
 
 function displayTranscript(text) {
@@ -975,7 +972,6 @@ async function loadTeachingBundle(files) {
   renderInstruction(result.instruction);
   setVideo(findFile(bundle.manifest.media?.video));
   setAudio(findFile(bundle.manifest.media?.audio));
-  ++transcriptGeneration;
   displayTranscript(result.transcript);
 
   teachTitle.textContent = bundle.manifest.title || "Recorded teaching";
