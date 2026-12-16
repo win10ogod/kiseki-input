@@ -133,7 +133,7 @@ std::vector<std::string> environment_entries(const EnvironmentOverrides& overrid
 #endif
 
 ProcessResult launch(const std::vector<std::string>& args, const std::filesystem::path& input,
-    const std::filesystem::path& output, const std::filesystem::path& error, bool wait, const EnvironmentOverrides& environment = {}) {
+    const std::filesystem::path& output, const std::filesystem::path& error, bool wait, const EnvironmentOverrides& environment = {}, bool stdio = false) {
     if (args.empty()) return {2, "", "empty process command"};
     for (const auto& arg : args) {
         if (arg.find('\0') != std::string::npos) {
@@ -142,9 +142,18 @@ ProcessResult launch(const std::vector<std::string>& args, const std::filesystem
     }
 #ifdef _WIN32
     SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-    const HANDLE in = CreateFileW(input.c_str(), GENERIC_READ, FILE_SHARE_READ, &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    const HANDLE out = CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    const HANDLE err = CreateFileW(error.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const auto inherited_stream = [&](DWORD stream) {
+        const auto source = GetStdHandle(stream);
+        if (!source || source == INVALID_HANDLE_VALUE) // a parent without a console has no such stream
+            return CreateFileW(L"NUL", stream == STD_INPUT_HANDLE ? GENERIC_READ : GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE copy = nullptr;
+        return DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy, 0, TRUE, DUPLICATE_SAME_ACCESS)
+            ? copy : INVALID_HANDLE_VALUE;
+    };
+    const HANDLE in = stdio ? inherited_stream(STD_INPUT_HANDLE) : CreateFileW(input.c_str(), GENERIC_READ, FILE_SHARE_READ, &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE out = stdio ? inherited_stream(STD_OUTPUT_HANDLE) : CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE err = stdio ? inherited_stream(STD_ERROR_HANDLE) : CreateFileW(error.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (in == INVALID_HANDLE_VALUE || out == INVALID_HANDLE_VALUE || err == INVALID_HANDLE_VALUE) {
         const auto code = GetLastError();
         for (const auto handle : {in, out, err}) if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
@@ -185,7 +194,7 @@ ProcessResult launch(const std::vector<std::string>& args, const std::filesystem
     for (const auto& arg : args) { if (!command.empty()) command += L' '; command += quote_argument(arg); }
     PROCESS_INFORMATION process{};
     auto block = environment.empty() ? std::wstring{} : environment_block(environment);
-    DWORD creation_flags = CREATE_NO_WINDOW | (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0) |
+    DWORD creation_flags = (stdio ? 0 : CREATE_NO_WINDOW) | (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0) |
                            (block.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT);
     if (!wait) {
         creation_flags |= CREATE_NEW_PROCESS_GROUP;
@@ -295,9 +304,9 @@ ProcessResult launch(const std::vector<std::string>& args, const std::filesystem
     if (const int init_err = posix_spawn_file_actions_init(&actions); init_err != 0) {
         return {2, "", std::string("cannot initialize spawn actions: ") + std::strerror(init_err)};
     }
-    int setup = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, input.c_str(), O_RDONLY | O_NOFOLLOW, 0600);
-    if (!setup) setup = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, output.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (!setup) setup = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, error.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    int setup = stdio ? 0 : posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, input.c_str(), O_RDONLY | O_NOFOLLOW, 0600);
+    if (!stdio && !setup) setup = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, output.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (!stdio && !setup) setup = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, error.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     pid_t pid = 0;
     const bool absolute_exec = !args.front().empty() && args.front().front() == '/';
     auto entries = environment.empty() ? std::vector<std::string>{} : environment_entries(environment);
@@ -344,6 +353,12 @@ std::string environment_text(const char* name) {
     const auto value = std::getenv(name);
     return value ? value : "";
 #endif
+}
+
+ProcessResult run_stdio(const std::vector<std::string>& arguments) {
+    try {
+        return launch(arguments, {}, {}, {}, true, {}, true);
+    } catch (const std::exception& error) { return {2, "", error.what()}; }
 }
 
 ProcessResult run_process(const std::vector<std::string>& arguments, const std::string& input, const EnvironmentOverrides& environment) {

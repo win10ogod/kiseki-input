@@ -7,7 +7,7 @@ python3 skills/kiseki-teach-recording/scripts/validate_bundle.py "$bundle"
 ```
 
 - Needs Python 3.9+ only; emits JSON on both success (exit `0`) and failure (exit `2`).
-- Exit `0` proves **structural validity** (manifest schema v2, non-escaping non-symlink paths, unique indexes, monotonic timeline, valid annotation targets, media/video keyframes). It does **not** prove the task succeeded visually or that a skill generalizes.
+- Exit `0` proves **structural validity** (manifest schema v2, non-escaping non-symlink paths, unique indexes, exactly one timeline entry per selected keyframe and action, monotonic timeline, valid annotation targets, media/video keyframes). It does **not** prove the task succeeded visually or that a skill generalizes.
 - Always check `warnings`, `eventCaptureMode`, and `eventSource`.
 
 ---

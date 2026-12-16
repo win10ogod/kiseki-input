@@ -10,6 +10,8 @@ After installation, open a new terminal and run `kiseki --version`. To begin CUA
 
 The embedded configuration WebUI (`kiseki config-ui`) binds to loopback only by default (`--allow-non-loopback` is required for non-loopback interfaces) and enforces CSRF tokens plus `Host`/`Origin` validation. See [SECURITY.md](https://github.com/win10ogod/kiseki-input/blob/master/SECURITY.md) for the security architecture and checksum verification steps.
 
-CUA convenience commands follow Cua Driver 0.49.9: element actions send `element_token` (`--element-index` needs `--snapshot-id`), `state` exposes the Driver's bounds (`--max-elements`, `--max-image-dimension`, `--since`, …) and takes no screenshot without `--output`, `text` keeps the Driver's batched typing unless `--delay-ms` is given, `draw` batches its segments through `run_steps`, JPEG capture is offered where the Driver supports it, and `session state` was removed with the Driver's `get_session_state`. See `docs/cua.md`.
+The `background cua` CLI was checked with Cua Driver 0.73.7, the current stable release, on Windows, macOS and Linux. It can query the installed CLI (`catalog`) and tool schemas (`tools --json`, `describe NAME --json`), read tool JSON from stdin (`--file -`) and opt in to direct streams (`driver --stdio -- ...`). When `draw` fails it reports how many segments were sent, and a batch that the Driver refused as a whole counts as none.
+
+`teach record` needs an output directory without an earlier recording, `teach annotate` rejects frame and event indexes that are not in the recording, and `background desktop` commands accept the `--state-dir` given to `start`. See the [CUA guide](cua.md).
 
 Read the [installation guide](https://github.com/win10ogod/kiseki-input/blob/master/docs/install.md) or open `share/kiseki/install.html` in your installation for step-by-step instructions, agent skill locations, and troubleshooting.

@@ -160,7 +160,7 @@ kiseki input key|combo|text|mouse|drag|sequence ...
 # Background and isolated operation
 kiseki background window screenshot [target selector] --output window.png
 kiseki background window text|key|mouse|drag [target selector] ...
-kiseki background desktop start|status|launch|screenshot|text|key|mouse|stop ...
+kiseki background desktop start|status|launch|screenshot|text|key|mouse|stop [--state-dir DIR] ...
 kiseki background cua setup|status|update|tools|describe|call|driver ...
 kiseki background cua launch|windows|state|screenshot|click|text|key|hotkey|drag|draw ...
 kiseki background cua feedback status|enable|disable|motion|preset ...
@@ -205,6 +205,8 @@ Supported step types: `key`, `combo`, `text`, `mouse`, `drag`, `background-mouse
 
 ## Teaching Recordings & Bundled Agent Skills
 
+Choose a fresh output directory for each recording. A completed recording publishes `manifest.json` last. `teach annotate` follows the manifest's `framesFile`, `eventsFile` and `annotationsFile` paths and checks that each requested ID exists before saving.
+
 `kiseki teach record` creates an Agivar-style teaching bundle optimized for LLM agents — compact native input timelines plus anchored keyframes rather than raw video:
 
 ```text
@@ -248,7 +250,7 @@ kiseki background cua tools
 kiseki background cua call get_window_state --file request.json
 ```
 
-- **Always up to date with upstream capabilities:** `tools`, `describe`, `call`, and `driver -- ...` forward directly to the installed `cua-driver` binary without shell interpretation, giving immediate access to modern `cua-driver` (`v0.73+`) features such as `delivery_mode`, `get_user_input_events`, permission modes (`standard`/`bounded`/`unrestricted`), cursor themes, browser-use tools, and `cua-driver mcp`.
+- **Upstream capabilities without waiting for Kiseki:** `tools`, `describe`, `call`, and `driver -- ...` forward to the installed `cua-driver` without shell interpretation, so its current features (`delivery_mode`, `get_user_input_events`, permission modes, cursor themes, browser tools) are available at once. `background cua catalog` lists the installed Driver's CLI, `tools --json` and `describe NAME --json` return its schemas, `call NAME --file -` reads JSON from a pipe, and `driver --stdio -- ...` connects the terminal or pipe to interactive commands.
 - **Workflow-boundary updates with full opt-out:** `setup`, `windows`, and `launch` install a missing official `cua-driver` and check for updates at workflow start; mid-workflow actions never restart the daemon. Set `KISEKI_CUA_AUTO_UPDATE=0`, `KISEKI_CUA_DRIVER`, or `CUA_DRIVER_RS_VERSION` to pin or disable automatic updates.
 
 See [docs/cua.md](docs/cua.md) for session workflows, snapshot tokens, Windows/Linux/macOS caveats, and environment variables.

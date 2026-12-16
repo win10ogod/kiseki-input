@@ -1,4 +1,5 @@
 #include "platform/session/cua_runtime.hpp"
+#include "core/atomic_file.hpp"
 #include "core/utf8_path.hpp"
 #include "platform/session/cua_process.hpp"
 
@@ -350,53 +351,9 @@ json check_update(const std::filesystem::path& binary, bool bypass_cache) {
 }
 
 void write_state(const std::filesystem::path& path, const json& value) {
-    std::error_code ec;
-    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
-        throw std::runtime_error("refusing to overwrite symlink CUA state file");
-    }
-    const std::string serialized = value.dump(2) + "\n";
-#ifdef _WIN32
-    const auto temporary = path.parent_path() / (path.filename().string() + ".tmp");
-    HANDLE handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot create CUA state temp file");
-    DWORD written = 0;
-    const bool write_ok = WriteFile(handle, serialized.data(), static_cast<DWORD>(serialized.size()), &written, nullptr) != FALSE &&
-                          written == serialized.size() && FlushFileBuffers(handle) != FALSE;
-    CloseHandle(handle);
-    if (!write_ok) {
-        std::filesystem::remove(temporary, ec);
-        throw std::runtime_error("cannot save CUA state: " + path_text(path));
-    }
-    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        std::filesystem::remove(temporary, ec);
-        throw std::runtime_error("cannot replace CUA state: " + path_text(path));
-    }
-#else
-    auto tmpl = (path.parent_path() / (path.filename().string() + ".XXXXXX")).string();
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    const int fd = mkstemp(buf.data());
-    if (fd < 0) throw std::runtime_error("cannot create CUA state temp file");
-    const std::filesystem::path temporary{buf.data()};
-    fchmod(fd, 0600);
-    std::size_t written_total = 0;
-    bool write_ok = true;
-    while (written_total < serialized.size()) {
-        const ssize_t n = write(fd, serialized.data() + written_total, serialized.size() - written_total);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            write_ok = false;
-            break;
-        }
-        written_total += static_cast<std::size_t>(n);
-    }
-    if (write_ok && fsync(fd) != 0) write_ok = false;
-    if (close(fd) != 0) write_ok = false;
-    if (!write_ok || rename(temporary.c_str(), path.c_str()) != 0) {
-        std::filesystem::remove(temporary, ec);
-        throw std::runtime_error("cannot save CUA state: " + path_text(path));
-    }
-#endif
+    std::string error;
+    if (!kiseki::core::write_file_atomically(path, value.dump(2) + "\n", error))
+        throw std::runtime_error{"cannot save CUA state: " + error};
 }
 
 std::filesystem::path update_record(const std::filesystem::path& directory) { return directory / "update-state.json"; }
@@ -490,10 +447,31 @@ OperationResult failure(const std::exception& error) {
 }
 }
 
-OperationResult cua_driver_command(const std::vector<std::string>& arguments) {
+OperationResult cua_driver_command(const std::vector<std::string>& arguments, bool stdio) {
     const auto binary = cua_driver_path();
     if (binary.empty()) return {.ok = false, .code = 2, .message = "", .error = "cua-driver was not found; run kiseki background cua setup"};
-    return result(driver(binary, arguments));
+    if (!stdio) return result(driver(binary, arguments));
+    std::vector<std::string> command{path_text(binary)};
+    command.insert(command.end(), arguments.begin(), arguments.end());
+    return result(detail::run_stdio(command));
+}
+
+OperationResult cua_tool_schemas(const std::string& tool) {
+    // "mcp" is the Driver CLI's dump-docs selector for tool metadata.
+    auto docs = cua_driver_command({"dump-docs", "--type", "mcp"});
+    if (!docs.ok) return docs;
+    try {
+        const auto catalog = json::parse(docs.message);
+        const auto& tools = catalog.at("tools").get_ref<const json::array_t&>();
+        if (tool.empty()) return docs;
+        for (const auto& entry : tools) {
+            if (entry.at("name") == tool) {
+                docs.message = entry.dump(2);
+                return docs;
+            }
+        }
+        return {.ok = false, .code = 64, .message = "", .error = "Unknown tool: " + tool};
+    } catch (const json::exception& e) { return failure(e); }
 }
 
 OperationResult cua_update(bool apply, bool force_check) {

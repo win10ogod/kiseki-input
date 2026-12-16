@@ -950,6 +950,40 @@ OperationResult mac_background_input_unavailable() {
 }
 
 #else
+// Resolve the supported Linux key names without an X server or X11 headers.
+// With X11, the same names are converted to KeySyms at dispatch.
+std::string linux_keysym_name(const std::string& key) {
+    const auto name = lower_copy(key);
+    if (name.size() == 1 && std::isalnum(static_cast<unsigned char>(name[0]))) return name;
+    if (name.size() == 7 && name.starts_with("numpad") && std::isdigit(static_cast<unsigned char>(name[6])))
+        return "KP_" + name.substr(6);
+    if (name.size() >= 2 && name.size() <= 3 && name[0] == 'f' &&
+        std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        const int number = std::atoi(name.c_str() + 1);
+        if (number >= 1 && number <= 35) return "F" + std::to_string(number);
+    }
+    static const std::map<std::string, const char*> aliases{
+        {"enter", "Return"}, {"return", "Return"}, {"esc", "Escape"}, {"escape", "Escape"}, {"space", "space"},
+        {"tab", "Tab"}, {"backspace", "BackSpace"}, {"shift", "Shift_L"}, {"ctrl", "Control_L"},
+        {"control", "Control_L"}, {"alt", "Alt_L"}, {"win", "Super_L"}, {"super", "Super_L"},
+        {"meta", "Super_L"}, {"left", "Left"}, {"right", "Right"}, {"up", "Up"}, {"down", "Down"},
+        {"lshift", "Shift_L"}, {"rshift", "Shift_R"}, {"lctrl", "Control_L"}, {"rctrl", "Control_R"},
+        {"lalt", "Alt_L"}, {"ralt", "Alt_R"}, {"option", "Alt_L"}, {"altgr", "ISO_Level3_Shift"},
+        {"rwin", "Super_R"}, {"rmeta", "Super_R"}, {"delete", "Delete"}, {"del", "Delete"},
+        {"forward-delete", "Delete"}, {"home", "Home"}, {"end", "End"}, {"pageup", "Page_Up"},
+        {"pagedown", "Page_Down"}, {"pgup", "Page_Up"}, {"pgdn", "Page_Down"}, {"insert", "Insert"},
+        {"capslock", "Caps_Lock"}, {"numlock", "Num_Lock"}, {"scrolllock", "Scroll_Lock"}, {"pause", "Pause"},
+        {"printscreen", "Print"}, {"menu", "Menu"}, {"minus", "minus"}, {"equal", "equal"},
+        {"leftbracket", "bracketleft"}, {"rightbracket", "bracketright"}, {"semicolon", "semicolon"},
+        {"quote", "apostrophe"}, {"backslash", "backslash"}, {"comma", "comma"}, {"period", "period"},
+        {"slash", "slash"}, {"grave", "grave"}, {"numpad-enter", "KP_Enter"}, {"numpad-add", "KP_Add"},
+        {"numpad-subtract", "KP_Subtract"}, {"numpad-multiply", "KP_Multiply"}, {"numpad-divide", "KP_Divide"},
+        {"numpad-decimal", "KP_Decimal"},
+    };
+    const auto found = aliases.find(name);
+    return found == aliases.end() ? "" : found->second;
+}
+
 #ifdef KISEKI_HAS_X11
 
 using XTestFakeKeyEventFn = int (*)(Display*, unsigned int, Bool, unsigned long);
@@ -984,81 +1018,8 @@ struct XTestApi {
 };
 
 KeySym keysym_for_name(const std::string& key) {
-    const std::string name = lower_copy(key);
-    if (name.size() == 1) {
-        return XStringToKeysym(name.c_str());
-    }
-    if (name == "enter" || name == "return") return XK_Return;
-    if (name == "esc" || name == "escape") return XK_Escape;
-    if (name == "space") return XK_space;
-    if (name == "tab") return XK_Tab;
-    if (name == "backspace") return XK_BackSpace;
-    if (name == "shift") return XK_Shift_L;
-    if (name == "ctrl" || name == "control") return XK_Control_L;
-    if (name == "alt") return XK_Alt_L;
-    if (name == "win" || name == "super" || name == "meta") return XK_Super_L;
-    if (name == "left") return XK_Left;
-    if (name == "right") return XK_Right;
-    if (name == "up") return XK_Up;
-    if (name == "down") return XK_Down;
-    static const std::map<std::string, KeySym> extra{
-        {"lshift", XK_Shift_L},
-        {"rshift", XK_Shift_R},
-        {"lctrl", XK_Control_L},
-        {"rctrl", XK_Control_R},
-        {"lalt", XK_Alt_L},
-        {"ralt", XK_Alt_R},
-        {"option", XK_Alt_L},
-        {"altgr", XK_ISO_Level3_Shift},
-        {"rwin", XK_Super_R},
-        {"rmeta", XK_Super_R},
-        {"delete", XK_Delete},
-        {"del", XK_Delete},
-        {"forward-delete", XK_Delete},
-        {"home", XK_Home},
-        {"end", XK_End},
-        {"pageup", XK_Page_Up},
-        {"pagedown", XK_Page_Down},
-        {"pgup", XK_Page_Up},
-        {"pgdn", XK_Page_Down},
-        {"insert", XK_Insert},
-        {"capslock", XK_Caps_Lock},
-        {"numlock", XK_Num_Lock},
-        {"scrolllock", XK_Scroll_Lock},
-        {"pause", XK_Pause},
-        {"printscreen", XK_Print},
-        {"menu", XK_Menu},
-        {"minus", XK_minus},
-        {"equal", XK_equal},
-        {"leftbracket", XK_bracketleft},
-        {"rightbracket", XK_bracketright},
-        {"semicolon", XK_semicolon},
-        {"quote", XK_apostrophe},
-        {"backslash", XK_backslash},
-        {"comma", XK_comma},
-        {"period", XK_period},
-        {"slash", XK_slash},
-        {"grave", XK_grave},
-        {"numpad-enter", XK_KP_Enter},
-        {"numpad-add", XK_KP_Add},
-        {"numpad-subtract", XK_KP_Subtract},
-        {"numpad-multiply", XK_KP_Multiply},
-        {"numpad-divide", XK_KP_Divide},
-        {"numpad-decimal", XK_KP_Decimal},
-    };
-    if (auto it = extra.find(name); it != extra.end())
-        return it->second;
-    if (name.size() == 7 && name.starts_with("numpad") && std::isdigit(static_cast<unsigned char>(name[6])))
-        return XK_KP_0 + name[6] - '0';
-    if (name.size() >= 2 && name.size() <= 3 && name[0] == 'f') {
-        if (!std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return std::isdigit(c); }))
-            return NoSymbol;
-        const int number = std::atoi(name.c_str() + 1);
-        if (number >= 1 && number <= 35) {
-            return static_cast<KeySym>(XK_F1 + number - 1);
-        }
-    }
-    return NoSymbol;
+    const auto name = linux_keysym_name(key);
+    return name.empty() ? NoSymbol : XStringToKeysym(name.c_str());
 }
 
 OperationResult with_display(const auto& callback) {
@@ -1516,7 +1477,7 @@ private:
 thread_local DriverVerifier *DriverVerifier::active_ = nullptr;
 
 // Persists the delivery verdict across Kiseki invocations so the risky self-test runs once
-// per (driver type, DLL identity, logon session) rather than on every command. Hand-rolled
+// per (driver type, argument, DLL identity, logon session) rather than on every command. Hand-rolled
 // single-line records keep input.cpp free of a JSON dependency for the boundary test build.
 struct DriverCacheKey {
     std::string type;
@@ -1531,10 +1492,12 @@ std::string current_session_id() {
     ProcessIdToSessionId(GetCurrentProcessId(), &session);
     return std::to_string(boot / 60) + "-" + std::to_string(session);
 }
-DriverCacheKey driver_cache_key(driver::Type type) {
+DriverCacheKey driver_cache_key(driver::Type type, const std::string& argument) {
     DriverCacheKey key;
     key.type = driver::type_name(type);
     key.session = current_session_id();
+    // Match the device argument too. A different DLL path or PID must reverify.
+    if (!argument.empty()) key.session += ":" + argument;
     WIN32_FILE_ATTRIBUTE_DATA info{};
     wchar_t path[MAX_PATH]{};
     if (GetModuleFileNameW(GetModuleHandleW(L"IbInputSimulator.dll"), path, MAX_PATH) &&
@@ -1606,6 +1569,8 @@ public:
     // without disturbing the desktop. A fresh self-test runs lazily in require_ready().
     void configure(const driver::Settings &settings) {
         if (configured_ && settings_.same_target(settings)) {
+            if (settings.reverify && !settings_.reverify && !managed_input_held())
+                verify_attempted_ = false;
             settings_ = settings; // refresh cache path / reverify without re-opening the device
             return;
         }
@@ -1703,7 +1668,7 @@ public:
             return fail(settings_.error);
         if (!sim_.loaded())
             return fail(sim_.load_error());
-        if (verify_attempted_ && !settings_.reverify)
+        if (verify_attempted_)
             return verified_result();
 
         if (settings_.type == driver::Type::any) {
@@ -1756,14 +1721,13 @@ private:
     driver::Delivery verify(driver::Type type) {
         const auto result = DriverVerifier::run([this](const INPUT &input) { sim_.send(&input, 1); });
         detail_ = result.detail;
-        if (result.delivery != driver::Delivery::deferred)
-            write_driver_cache(settings_.cache_path, driver_cache_key(type), result.delivery);
+        write_driver_cache(settings_.cache_path, driver_cache_key(type, settings_.argument), result.delivery);
         return result.delivery;
     }
     std::optional<driver::Delivery> cached_delivery(driver::Type type) const {
         if (settings_.reverify)
             return std::nullopt;
-        return read_driver_cache(settings_.cache_path, driver_cache_key(type));
+        return read_driver_cache(settings_.cache_path, driver_cache_key(type, settings_.argument));
     }
 
     IbInputSimulator sim_;
@@ -2375,6 +2339,15 @@ bool background_window_input_available() {
 #endif
 }
 
+std::optional<std::vector<std::string>> parse_held_buttons(std::string buttons) {
+    std::replace(buttons.begin(), buttons.end(), ',', '+');
+    auto parsed = split_keys(buttons);
+    for (const auto& button : parsed)
+        if (button != "left" && button != "right" && button != "middle" && button != "x1" && button != "x2")
+            return std::nullopt;
+    return parsed;
+}
+
 bool key_supported(const std::string &key) {
 #ifdef _WIN32
     return virtual_key_for_name(key) != 0;
@@ -2383,7 +2356,7 @@ bool key_supported(const std::string &key) {
 #elif defined(KISEKI_HAS_X11)
     return keysym_for_name(key) != NoSymbol;
 #else
-    return false;
+    return !linux_keysym_name(key).empty();
 #endif
 }
 OperationResult key_action(const std::string &key, bool down, const std::string &requested, bool cleanup_only) {
@@ -2730,12 +2703,8 @@ OperationResult background_mouse_action(const BackgroundMouseOptions& options) {
     const auto receiver_id = bound ? options.binding->receiver_window_id : options.receiver_window_id;
     if (bound && !options.receiver_window_id.empty() && options.receiver_window_id != receiver_id)
         return fail("cannot change receiver while a sequence button is held");
-    std::string explicit_buttons = options.held_buttons;
-    std::replace(explicit_buttons.begin(), explicit_buttons.end(), ',', '+');
-    const auto explicit_list = split_keys(explicit_buttons);
-    for (const auto &b : explicit_list)
-        if (b != "left" && b != "right" && b != "middle" && b != "x1" && b != "x2")
-            return fail("unsupported held button: " + b);
+    const auto explicit_list = parse_held_buttons(options.held_buttons);
+    if (!explicit_list) return fail("unsupported held button: " + options.held_buttons);
 #ifdef _WIN32
     return with_resolved_hwnd(target, [&](HWND hwnd) {
         DWORD process_id = 0;
@@ -2780,7 +2749,7 @@ OperationResult background_mouse_action(const BackgroundMouseOptions& options) {
                 if (b == exclude)
                     continue;
                 if (state.buttons.contains(b) ||
-                    std::find(explicit_list.begin(), explicit_list.end(), b) != explicit_list.end())
+                    std::find(explicit_list->begin(), explicit_list->end(), b) != explicit_list->end())
                     result |= std::string{b} == "left"     ? MK_LBUTTON
                               : std::string{b} == "right"  ? MK_RBUTTON
                               : std::string{b} == "middle" ? MK_MBUTTON
@@ -2887,7 +2856,7 @@ OperationResult background_mouse_action(const BackgroundMouseOptions& options) {
             unsigned result = 0;
             for (const auto *b : {"left", "middle", "right"})
                 if (buttons.contains(b) ||
-                    std::find(explicit_list.begin(), explicit_list.end(), b) != explicit_list.end())
+                    std::find(explicit_list->begin(), explicit_list->end(), b) != explicit_list->end())
                     result |= std::string{b} == "left"     ? Button1Mask
                               : std::string{b} == "middle" ? Button2Mask
                                                            : Button3Mask;

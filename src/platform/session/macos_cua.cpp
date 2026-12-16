@@ -188,19 +188,19 @@ std::string image_format_of(const std::filesystem::path& path) {
     return {};
 }
 
-// A file named as JPEG must hold JPEG bytes, and one named as PNG must not; other names are not checked.
+// Only check encodings requested by state/screenshot. Raw calls choose their own format.
 bool image_signature(const std::filesystem::path& path, const std::string& format) {
     if (format != "jpeg" && format != "png") return true;
     std::ifstream stream(path, std::ios::binary);
-    std::array<unsigned char, 3> head{};
-    stream.read(reinterpret_cast<char*>(head.data()), head.size());
-    const bool jpeg = stream.gcount() == 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF;
-    return format == "jpeg" ? jpeg : !jpeg;
+    std::array<unsigned char, 8> head{};
+    if (!stream.read(reinterpret_cast<char*>(head.data()), head.size())) return false;
+    if (format == "png") return head == std::array<unsigned char, 8>{137, 80, 78, 71, 13, 10, 26, 10};
+    return head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF;
 }
 
 struct CaptureOutput {
     std::filesystem::path target, directory, staged;
-    std::string format; // when "jpeg", the new file must carry a JPEG signature
+    std::string format;
     explicit CaptureOutput(const std::filesystem::path& output, std::string image_format = "")
         : format(std::move(image_format)) {
         if (output.empty() || output.filename().empty()) {
@@ -398,8 +398,8 @@ OperationResult run_cua_tool_once(
 }
 
 // A provider session ends after a while without use, or when end_session ended it. A call that names it is rejected with
-// "session 'X' has ended; ... Call start_session with this id ..." (Driver up to 0.4x) or
-// "session has ended; ... Call start_session with session 'X' to start it again ..." (Driver 0.49). Returns X, or "".
+// "session 'X' has ended; ... call start_session ..." (Driver up to 0.28, and 0.50+) or
+// "session has ended; ... Call start_session with session 'X' to start it again ..." (Driver 0.31-0.49). Returns X, or "".
 std::string ended_session_id(const std::string& text) {
     const std::string head = "session '";
     const std::string tail = "' has ended";
@@ -424,8 +424,16 @@ OperationResult run_cua_tool(
     const std::string& image_format = "") {
     auto result = run_cua_tool_once(tool, arguments, screenshot_output, image_format);
     if (result.ok || tool == "start_session") return result;
-    const auto ended = ended_session_id(result.error);
-    if (ended.empty() || !arguments.contains("session") || !arguments["session"].is_string() || arguments["session"].get<std::string>() != ended) return result;
+    // The refusal of the whole call is safe to repeat: the Driver sends it before it runs the tool. A batch step can fail with the
+    // same message after earlier steps ran; that reply has no `refusal` and is returned as it is.
+    auto refusal = result.error; // Driver up to 0.49: text on stderr
+    if (const auto payload = nlohmann::json::parse(result.message, nullptr, false); payload.is_object()) {
+        const auto code = nlohmann::json::json_pointer{"/refusal/code"};
+        if (!payload.contains(code) || payload[code] != "session_ended") return result;
+        refusal = payload["refusal"].value("message", "");
+    }
+    const auto ended = ended_session_id(refusal);
+    if (ended.empty() || !arguments.contains("session") || arguments["session"] != ended) return result;
     const auto revived = run_cua_tool_once("start_session", nlohmann::json{{"session", ended}});
     if (!revived.ok) {
         result.error += "\nKiseki tried start_session for '" + ended + "': " + revived.error;
@@ -460,7 +468,7 @@ OperationResult jpeg_unavailable_or(OperationResult result) {
     if (!result.ok && mentions(result.error, "screenshot_format") &&
         (mentions(result.error, "unknown argument") || mentions(result.error, "invalid_arguments"))) {
         result.error = "This Cua Driver cannot capture JPEG on this platform: its get_window_state has no screenshot_format field "
-                       "(Driver 0.49.9 offers it on macOS, not on Windows or Linux). Nothing was written; use a .png output.\n" + result.error;
+                       "(Driver 0.73.7 offers it on macOS, not on Windows or Linux). Nothing was written; use a .png output.\n" + result.error;
     }
     return result;
 }
@@ -552,10 +560,14 @@ int resolve_pid_for_window_id(std::uint64_t window_id, std::string& error) {
             return 0;
         }
 
+        const auto decimal_id = std::to_string(window_id);
         for (const auto& window : *windows) {
-            if (window.value("window_id", 0ULL) == static_cast<unsigned long long>(window_id)) {
-                return window.value("pid", 0);
-            }
+            // The Driver writes an id that a JSON double cannot hold as a decimal string.
+            const auto id = window.value("window_id", nlohmann::json{});
+            if (id != window_id && id != decimal_id) continue;
+            if (const auto pid = window.value("pid", nlohmann::json{}); pid.is_number_integer() && pid > 0) return pid.get<int>();
+            error = "Cua Driver lists window " + decimal_id + " without a PID; pass --pid";
+            return 0;
         }
         error = "Cua Driver list_windows did not contain window_id " + std::to_string(window_id);
         return 0;
@@ -826,17 +838,18 @@ OperationResult macos_cua_click(const MacCuaClickOptions& options) {
     }
     add_modifiers(arguments, options.modifiers);
 
-    const std::string button = options.button.empty() ? "left" : options.button;
-    if (button == "left") {
-        return run_cua_with_options("click", arguments, options.provider_json);
-    }
-    if (button == "double") {
-        return run_cua_with_options("double_click", arguments, options.provider_json);
-    }
-    if (button == "right") {
-        return run_cua_with_options("right_click", arguments, options.provider_json);
-    }
-    return fail("background cua click --button must be left, right, or double");
+    if (!options.button.empty() && options.button != "left" && options.button != "right" && options.button != "double")
+        return fail("background cua click --button must be left, right, or double");
+
+    // --button selects the native tool, so it never reaches merge_provider_fields as a field of its own.
+    const auto* tool = options.button == "double" ? "double_click" : options.button == "right" ? "right_click" : "click";
+    try {
+        const auto extra = provider_fields(options.provider_json);
+        if (!options.button.empty() && extra.contains("button"))
+            return fail("--provider-json conflicts with explicit field: button");
+        merge_provider_fields(arguments, extra);
+    } catch (const std::exception& error) { return fail(error.what()); }
+    return run_cua_tool(tool, arguments);
 }
 
 OperationResult macos_cua_type_text(const MacCuaTextOptions& options) {
@@ -1000,10 +1013,16 @@ OperationResult macos_cua_draw(const MacCuaDrawOptions& options) {
 
     constexpr std::size_t max_batch_steps = 64;   // run_steps maxItems
     constexpr int max_batch_delay_ms = 2000;      // run_steps delay_ms maximum
+    constexpr int max_batch_drag_ms = 10000;      // run_steps refuses a longer drag; a direct drag call is not checked
     constexpr long long batch_budget_ms = 40000;  // a batch must finish within the provider's 60 s; leave room for per-step work
     constexpr long long per_step_allowance_ms = 150;
     const auto session = configured_cua_session_id();
     if (options.stroke_gap_ms <= max_batch_delay_ms) {
+        // Find a refused segment now: in a later batch it would stop a path that is already partly drawn.
+        for (std::size_t segment = 1; segment <= segment_count; ++segment)
+            if (duration(segment) > max_batch_drag_ms)
+                return fail("background cua draw segment " + std::to_string(segment) + " lasts " + std::to_string(duration(segment)) +
+                    " ms; a batched drag takes at most " + std::to_string(max_batch_drag_ms) + " ms. Nothing was sent");
         std::size_t next = 1;
         std::size_t calls = 0;
         bool batching = true;
@@ -1026,27 +1045,27 @@ OperationResult macos_cua_draw(const MacCuaDrawOptions& options) {
             ++calls;
             if (result.ok) continue;
             const auto payload = nlohmann::json::parse(result.message, nullptr, false);
-            const bool steps_ran = payload.is_object() && (payload.contains("steps") || payload.contains("executed"));
-            if (first == 1 && !steps_ran &&
-                (unknown_tool(result.error, "run_steps") || mentions(result.error, "unknown argument"))) {
-                batching = false; // nothing ran: this Driver has no (compatible) run_steps
+            if (first == 1 && !payload.is_object() && unknown_tool(result.error, "run_steps")) {
+                batching = false; // nothing ran: this Driver has no run_steps
                 break;
             }
-            auto failed = first;
+            // `steps` reports what ran and ends with the failed step. Without it the whole batch was refused and nothing ran, even
+            // though `failed_step` can name the segment at fault.
+            std::string where = " batch starting at segment " + std::to_string(first);
             std::string reason;
+            auto sent = first - 1;
             if (payload.is_object() && payload.contains("failed_step") && payload["failed_step"].is_number_unsigned()) {
                 const auto index = payload["failed_step"].get<std::size_t>();
-                failed = first + index;
-                if (payload.contains("steps") && payload["steps"].is_array())
-                    for (const auto& step : payload["steps"])
-                        if (step.value("index", -1) == static_cast<int>(index)) {
-                            if (step.contains("code") && step["code"].is_string()) reason = step["code"].get<std::string>() + ": ";
-                            if (step.contains("message") && step["message"].is_string()) reason += step["message"].get<std::string>();
-                        }
+                where = " segment " + std::to_string(first + index);
+                if (payload.contains("steps")) {
+                    sent += index;
+                    const auto& step = payload["steps"].back();
+                    if (step.contains("code")) reason = ": " + step["code"].get<std::string>();
+                    reason += ": " + step.value("message", "");
+                }
             }
-            return fail("background cua draw segment " + std::to_string(failed) + " failed" + (reason.empty() ? "" : ": " + reason) +
-                    (failed > 1 ? "; segments 1-" + std::to_string(failed - 1) + " were delivered" : std::string{}) + ".\n" + result.error,
-                result.code);
+            return fail("background cua draw" + where + " failed" + reason + "; segments sent before it: " + std::to_string(sent) + ".\n" +
+                    result.error, result.code);
         }
         if (batching) {
             return ok("background cua draw sent " + std::to_string(segment_count) + " drag segment(s) in " + std::to_string(calls) +

@@ -9,6 +9,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -665,9 +666,6 @@ std::vector<std::string> normalize_integrated_commands(const CLI::App& app, cons
     if (tail_size >= 2 && args[command_index + 1] == "desktop") {
         return replace_command_tail(args, command_index, 2, {"background-desktop"});
     }
-    if (tail_size >= 2 && args[command_index + 1] == "cua") {
-        return replace_command_tail(args, command_index, 2, {"cua-background"});
-    }
     if (tail_size >= 3 && args[command_index + 1] == "window") {
         const auto& action = args[command_index + 2];
         if (action == "screenshot" || action == "capture") {
@@ -876,15 +874,18 @@ bool optional_bool(const nlohmann::json& object, const char* key, bool fallback)
     return object.at(key).get<bool>();
 }
 
-TargetOptions optional_target_options(const nlohmann::json& object) {
+TargetOptions required_target_options(const nlohmann::json& object) {
     const int pid = optional_int(object, "targetPid", 0);
     if (pid < 0)
         throw std::runtime_error{"targetPid must be non-negative"};
-    return TargetOptions{
+    const auto target = TargetOptions{
         .title = optional_string(object, "targetTitle", ""),
         .pid = static_cast<std::uint32_t>(pid),
         .window_id = optional_string(object, "targetWindowId", ""),
     };
+    if (!target.pid && target.title.empty() && target.window_id.empty())
+        throw std::runtime_error{"background step requires targetTitle, targetPid or targetWindowId"};
+    return target;
 }
 
 void require_no_partial_mouse_position(const MacroStep& step) {
@@ -968,8 +969,10 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
             {"dx", "dy", "x", "y", "absolute", "click", "clickCount", "clickIntervalMs", "holdMs", "wheel", "hwheel"});
         if (step.type == "background-mouse") {
             fields({"targetTitle", "targetPid", "targetWindowId", "heldButtons", "receiverWindowId"});
-            step.target = optional_target_options(step_json);
+            step.target = required_target_options(step_json);
             step.held_buttons = optional_string(step_json, "heldButtons", "");
+            if (!kiseki::platform::input::parse_held_buttons(step.held_buttons))
+                throw std::runtime_error{"invalid heldButtons"};
             step.receiver_window_id = optional_string(step_json, "receiverWindowId", "");
             if (!step_json.contains("x") || !step_json.contains("y"))
                 throw std::runtime_error{"background-mouse requires x and y"};
@@ -993,6 +996,8 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
         step.absolute = optional_bool(step_json, "absolute", step.has_x && step.has_y);
         step.click = optional_string(step_json, "click", "none");
         require_no_partial_mouse_position(step);
+        if (step.has_x && !step.absolute)
+            throw std::runtime_error{"relative mouse movement requires dx and dy instead of x and y"};
         const std::set<std::string> clicks{"none",      "left",    "right",      "middle",   "x1",          "x2",
                                            "left-down", "left-up", "right-down", "right-up", "middle-down", "middle-up",
                                            "x1-down",   "x1-up",   "x2-down",    "x2-up"};
@@ -1013,7 +1018,7 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
         step.end_hold_ms = duration("endHoldMs");
         if (step.type == "background-drag") {
             fields({"targetTitle", "targetPid", "targetWindowId"});
-            step.target = optional_target_options(step_json);
+            step.target = required_target_options(step_json);
         } else {
             fields({"modifiers"});
             step.modifiers = optional_string(step_json, "modifiers", "");
@@ -1023,7 +1028,7 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
     } else if (step.type == "background-screenshot") {
         fields({"output", "targetTitle", "targetPid", "targetWindowId"});
         step.output_path = required_string(step_json, "output", "background-screenshot step");
-        step.target = optional_target_options(step_json);
+        step.target = required_target_options(step_json);
     } else if (step.type == "screenshot") {
         fields({"output"});
         step.output_path = required_string(step_json, "output", "screenshot step");
@@ -1034,6 +1039,11 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
         throw std::runtime_error{"unsupported macro step type: " + step.type};
     }
 
+    if (step.type == "screenshot" || step.type == "background-screenshot") {
+        const auto error = kiseki::platform::capture::image_output_path_error(step.output_path);
+        if (!error.empty())
+            throw std::runtime_error{error};
+    }
     for (const auto &[name, value] : step_json.items()) {
         if (!allowed.contains(name))
             throw std::runtime_error{context + " has unknown field '" + name + "'"};
@@ -1496,6 +1506,7 @@ Dependencies default_dependencies() {
                                                   kiseki::platform::session::BackgroundDesktopLaunchOptions{
                                                       .display = options.display,
                                                       .command = options.command,
+                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1505,6 +1516,7 @@ Dependencies default_dependencies() {
                                                 kiseki::platform::session::BackgroundDesktopScreenshotOptions{
                                                     .display = options.display,
                                                     .output_path = options.output_path,
+                                                    .state_directory = options.state_directory,
                                                 }),
                                             io, options.json);
             },
@@ -1514,6 +1526,7 @@ Dependencies default_dependencies() {
                                                   kiseki::platform::session::BackgroundDesktopTextOptions{
                                                       .display = options.display,
                                                       .text = options.text,
+                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1523,6 +1536,7 @@ Dependencies default_dependencies() {
                                                   kiseki::platform::session::BackgroundDesktopKeyOptions{
                                                       .display = options.display,
                                                       .key = options.key,
+                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1534,6 +1548,7 @@ Dependencies default_dependencies() {
                                                       .x = options.x,
                                                       .y = options.y,
                                                       .click = options.click,
+                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1550,12 +1565,16 @@ Dependencies default_dependencies() {
             using namespace kiseki::platform::session;
             if (options.operation == "setup") return print_operation_result(cua_setup(!options.no_update, options.startup_wait_ms), io);
             if (options.operation == "update") return print_operation_result(cua_update(options.apply), io);
+            if (options.operation == "catalog") return print_operation_result(cua_driver_command({"dump-docs", "--type", "cli"}), io);
+            if (options.json_schema) return print_operation_result(cua_tool_schemas(options.tool), io);
             if (options.operation == "tools") return print_operation_result(cua_driver_command({"list-tools"}), io);
             if (options.operation == "describe") return print_operation_result(cua_driver_command({"describe", options.tool}), io);
-            if (options.operation == "driver") return print_operation_result(cua_driver_command(options.driver_arguments), io);
+            if (options.operation == "driver") return print_operation_result(cua_driver_command(options.driver_arguments, options.stdio), io);
             try {
                 nlohmann::json arguments;
-                if (!options.arguments_file.empty()) {
+                if (options.arguments_file == "-") {
+                    arguments = nlohmann::json::parse(std::cin);
+                } else if (!options.arguments_file.empty()) {
                     std::ifstream file(options.arguments_file, std::ios::binary);
                     if (!file) throw std::runtime_error("cannot read CUA argument file: " + options.arguments_file.string());
                     arguments = nlohmann::json::parse(file);
@@ -2074,7 +2093,7 @@ int run(
         .x = 0.0,
         .y = 0.0,
         .has_xy = false,
-        .button = "left",
+        .button = {},
         .modifiers = {},
     };
     MacBackgroundTextOptions mac_background_text_options{
@@ -2744,6 +2763,7 @@ int run(
 
     auto* background_desktop_launch = background_desktop->add_subcommand("launch", "Launch a command inside the background desktop");
     background_desktop_launch->add_option("--display", background_desktop_launch_options.display, "X11 display such as :99");
+    background_desktop_launch->add_option("--state-dir", background_desktop_launch_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_launch->add_option("--command", background_desktop_launch_options.command, "Shell command to launch")->required();
     background_desktop_launch->callback([&]() {
         if (!dependencies.background_desktop_launch) {
@@ -2769,6 +2789,7 @@ int run(
 
     auto* background_desktop_screenshot = background_desktop->add_subcommand("screenshot", "Capture the background desktop to an image file");
     background_desktop_screenshot->add_option("--display", background_desktop_screenshot_options.display, "X11 display such as :99");
+    background_desktop_screenshot->add_option("--state-dir", background_desktop_screenshot_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_screenshot->add_option("-o,--output", background_desktop_screenshot_options.output_path, "Output image path; .png writes PNG, .bmp writes BMP")->required();
     background_desktop_screenshot->add_flag("--json", background_desktop_screenshot_options.json, "Return capture metadata and pixel coordinates");
     background_desktop_screenshot->callback([&]() {
@@ -2782,6 +2803,7 @@ int run(
 
     auto* background_desktop_text = background_desktop->add_subcommand("text", "Type text into the background desktop");
     background_desktop_text->add_option("--display", background_desktop_text_options.display, "X11 display such as :99");
+    background_desktop_text->add_option("--state-dir", background_desktop_text_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_text->add_option("--text", background_desktop_text_options.text, "Text to type");
     background_desktop_text->add_option("--file", background_desktop_text_options.text_file, "UTF-8 text file to type");
     background_desktop_text->callback([&]() {
@@ -2809,6 +2831,7 @@ int run(
 
     auto* background_desktop_key = background_desktop->add_subcommand("key", "Tap a key in the background desktop");
     background_desktop_key->add_option("--display", background_desktop_key_options.display, "X11 display such as :99");
+    background_desktop_key->add_option("--state-dir", background_desktop_key_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_key->add_option("--key", background_desktop_key_options.key, "Key name")->required();
     background_desktop_key->callback([&]() {
         if (!dependencies.background_desktop_key) {
@@ -2821,6 +2844,7 @@ int run(
 
     auto* background_desktop_mouse = background_desktop->add_subcommand("mouse", "Move and optionally click in the background desktop");
     background_desktop_mouse->add_option("--display", background_desktop_mouse_options.display, "X11 display such as :99");
+    background_desktop_mouse->add_option("--state-dir", background_desktop_mouse_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_mouse->add_option("--x", background_desktop_mouse_options.x, "Background desktop X coordinate")->required();
     background_desktop_mouse->add_option("--y", background_desktop_mouse_options.y, "Background desktop Y coordinate")->required();
     background_desktop_mouse->add_option("--click", background_desktop_mouse_options.click, "none, left, right, middle, left-down, left-up, right-down, right-up, middle-down, or middle-up");
@@ -2897,6 +2921,7 @@ int run(
     background_desktop_stop_help->add_option("--state-dir", background_desktop_stop_options.state_directory, "Directory for background desktop state files");
     auto* background_desktop_launch_help = background_desktop_alias->add_subcommand("launch", "Launch a command inside the background desktop");
     background_desktop_launch_help->add_option("--display", background_desktop_launch_options.display, "X11 display such as :99");
+    background_desktop_launch_help->add_option("--state-dir", background_desktop_launch_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_launch_help->add_option("--command", background_desktop_launch_options.command, "Shell command to launch")->required();
     auto* background_desktop_status_help = background_desktop_alias->add_subcommand("status", "Report whether the Kiseki-started Xvfb display is running (read-only)");
     background_desktop_status_help->add_option("--display", background_desktop_status_options.display, "X11 display such as :99");
@@ -2904,27 +2929,33 @@ int run(
     background_desktop_status_help->add_flag("--json", background_desktop_status_options.json, "Print machine-readable status");
     auto* background_desktop_screenshot_help = background_desktop_alias->add_subcommand("screenshot", "Capture the background desktop to an image file");
     background_desktop_screenshot_help->add_option("--display", background_desktop_screenshot_options.display, "X11 display such as :99");
+    background_desktop_screenshot_help->add_option("--state-dir", background_desktop_screenshot_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_screenshot_help->add_option("-o,--output", background_desktop_screenshot_options.output_path, "Output image path; .png writes PNG, .bmp writes BMP")->required();
     background_desktop_screenshot_help->add_flag("--json", background_desktop_screenshot_options.json, "Return capture metadata and pixel coordinates");
     auto* background_desktop_text_help = background_desktop_alias->add_subcommand("text", "Type text into the background desktop");
     background_desktop_text_help->add_option("--display", background_desktop_text_options.display, "X11 display such as :99");
+    background_desktop_text_help->add_option("--state-dir", background_desktop_text_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_text_help->add_option("--text", background_desktop_text_options.text, "Text to type");
     background_desktop_text_help->add_option("--file", background_desktop_text_options.text_file, "UTF-8 text file to type");
     auto* background_desktop_key_help = background_desktop_alias->add_subcommand("key", "Tap a key in the background desktop");
     background_desktop_key_help->add_option("--display", background_desktop_key_options.display, "X11 display such as :99");
+    background_desktop_key_help->add_option("--state-dir", background_desktop_key_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_key_help->add_option("--key", background_desktop_key_options.key, "Key name")->required();
     auto* background_desktop_mouse_help = background_desktop_alias->add_subcommand("mouse", "Move and optionally click in the background desktop");
     background_desktop_mouse_help->add_option("--display", background_desktop_mouse_options.display, "X11 display such as :99");
+    background_desktop_mouse_help->add_option("--state-dir", background_desktop_mouse_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_mouse_help->add_option("--x", background_desktop_mouse_options.x, "Background desktop X coordinate")->required();
     background_desktop_mouse_help->add_option("--y", background_desktop_mouse_options.y, "Background desktop Y coordinate")->required();
     background_desktop_mouse_help->add_option("--click", background_desktop_mouse_options.click, "none, left, right, middle, left-down, left-up, right-down, right-up, middle-down, or middle-up");
 
-    // CUA convenience commands are defined once and registered twice: under `background cua` for help output, and under the
-    // internal `cua-background` command that `background cua ...` is rewritten to for dispatch (BIND attaches callbacks).
-    auto add_cua_operation_commands = [&](CLI::App* parent, bool bind) {
+    // Help and dispatch share the same CUA commands.
+    auto* background_cua = background->add_subcommand("cua", "Cua Driver target-routed background operations");
+    background_cua->require_subcommand(1, 1);
+    {
+        auto* parent = background_cua;
         auto* status = parent->add_subcommand("status", "Check Cua Driver permissions and availability (read-only)");
         status->add_flag("--prompt", mac_background_status_options.prompt, "macOS: request missing Accessibility and Screen Recording permissions");
-        if (bind) status->callback([&]() {
+        status->callback([&]() {
             if (!dependencies.mac_background_status) {
                 io.err << "background cua status backend is not configured\n";
                 exit_code = 2;
@@ -2940,9 +2971,9 @@ int run(
         launch->add_option("--aumid", mac_background_launch_options.aumid, "Windows: AUMID of a packaged app");
         launch->add_option("--path", mac_background_launch_options.path, "Windows: full path to an executable");
         launch->add_option("--url", mac_background_launch_options.urls, "URL or file path to hand to the app; repeat for multiple values");
-        launch->add_flag("--new-instance", mac_background_launch_options.new_instance, "Ask for a new app instance (macOS; a no-op on Windows; Linux 0.49.9 rejects it)");
+        launch->add_flag("--new-instance", mac_background_launch_options.new_instance, "Ask for a new app instance (macOS; a no-op on Windows; unsupported on Linux)");
         launch->add_option("--arg", mac_background_launch_options.arguments, "Additional argv entry for the launched process; repeat for multiple values");
-        if (bind) launch->callback([&]() {
+        launch->callback([&]() {
             if (!dependencies.mac_background_launch) {
                 io.err << "background cua launch backend is not configured\n";
                 exit_code = 2;
@@ -2962,7 +2993,7 @@ int run(
         auto* windows_pid = windows->add_option("--pid", mac_background_windows_options.pid, "Restrict windows to a process id");
         windows->add_option("--app", mac_background_windows_options.app, "Only windows of apps whose name contains this text, or whose bundle id equals it");
         windows->add_flag("--on-screen-only", mac_background_windows_options.on_screen_only, "Drop off-screen, minimized, or off-Space windows");
-        if (bind) windows->callback([&, windows_pid]() {
+        windows->callback([&, windows_pid]() {
             if (!dependencies.mac_background_windows) {
                 io.err << "background cua windows backend is not configured\n";
                 exit_code = 2;
@@ -2978,16 +3009,16 @@ int run(
         state->add_option("--window-id", mac_background_state_options.window_id, "Target Cua Driver window id")->required();
         state->add_option("-o,--output", mac_background_state_options.output_path, "Screenshot file (.png, or .jpg where the Driver offers JPEG); without it the read takes no screenshot");
         state->add_option("--query", mac_background_state_options.query, "Case-insensitive filter: matching rows plus their ancestors, original indices kept");
-        auto* state_max_elements = state->add_option("--max-elements", mac_background_state_max_elements, "Element budget of the tree walk (Driver default 250)");
+        auto* state_max_elements = state->add_option("--max-elements", mac_background_state_max_elements, "Override the Driver tree-walk element budget");
         auto* state_max_depth = state->add_option("--max-depth", mac_background_state_max_depth, "Depth limit of the tree walk");
-        auto* state_timeout = state->add_option("--timeout-ms", mac_background_state_timeout_ms, "Tree-walk time budget in milliseconds (Driver default 1000)");
+        auto* state_timeout = state->add_option("--timeout-ms", mac_background_state_timeout_ms, "Override the Driver tree-walk time budget in milliseconds");
         auto* state_image = state->add_option("--max-image-dimension", mac_background_state_max_image_dimension, "Screenshot long-edge limit in pixels; 0 = native resolution (default: the Driver's configured cap)");
         state->add_option("--tree-format", mac_background_state_options.tree_format, "markdown (Driver default), elements (per-row element_token and frame) or both");
         state->add_option("--since", mac_background_state_options.since, "snapshot_id (or latest) of an earlier read of this window: return only what changed");
         state->add_flag("--full-output", mac_background_state_options.full_output, "Both tree formats, all metadata and the platform's own walk limits");
         state->add_flag("--no-tree", mac_background_state_options.no_tree, "Screenshot only (needs --output). Check invalidated_snapshot_ids before reusing tokens.");
         state->add_flag("--verbose", mac_background_state_options.verbose, "Include the Driver's _note and capability report");
-        if (bind) state->callback([&, state_max_elements, state_max_depth, state_timeout, state_image]() {
+        state->callback([&, state_max_elements, state_max_depth, state_timeout, state_image]() {
             if (!dependencies.mac_background_state) {
                 io.err << "background cua state backend is not configured\n";
                 exit_code = 2;
@@ -3008,7 +3039,7 @@ int run(
         screenshot->add_option("--format", mac_background_screenshot_options.format, "png or jpeg (default from the --output extension); JPEG needs the Driver's screenshot_format (macOS 0.49.9)");
         auto* screenshot_quality = screenshot->add_option("--quality", mac_background_screenshot_quality, "JPEG quality (screenshot_quality)");
         auto* screenshot_image = screenshot->add_option("--max-image-dimension", mac_background_screenshot_max_image_dimension, "Long-edge limit in pixels; 0 = native resolution (default: the Driver's configured cap)");
-        if (bind) screenshot->callback([&, screenshot_quality, screenshot_image]() {
+        screenshot->callback([&, screenshot_quality, screenshot_image]() {
             if (!dependencies.mac_background_screenshot) {
                 io.err << "background cua screenshot backend is not configured\n";
                 exit_code = 2;
@@ -3034,9 +3065,9 @@ int run(
         click->add_option("--element-token", mac_background_click_options.element_token, token_help);
         auto* click_x = click->add_option("--x", mac_background_click_options.x, "Window-local screenshot pixel X");
         auto* click_y = click->add_option("--y", mac_background_click_options.y, "Window-local screenshot pixel Y");
-        click->add_option("--button", mac_background_click_options.button, "left, right, or double");
+        click->add_option("--button", mac_background_click_options.button, "left (default), right, or double");
         click->add_option("--modifiers", mac_background_click_modifiers, "Comma or plus separated modifier keys");
-        if (bind) click->callback([&, click_window, click_element, click_x, click_y]() {
+        click->callback([&, click_window, click_element, click_x, click_y]() {
             if (!dependencies.mac_background_click) {
                 io.err << "background cua click backend is not configured\n";
                 exit_code = 2;
@@ -3082,7 +3113,7 @@ int run(
         text->add_option("--snapshot-id", mac_background_text_options.snapshot_id, snapshot_help);
         text->add_option("--element-token", mac_background_text_options.element_token, token_help);
         auto* text_delay = text->add_option("--delay-ms", mac_background_text_delay_ms, "Milliseconds between characters (0-200); omitted = the Driver's default pacing");
-        if (bind) text->callback([&, text_window, text_element, text_delay]() {
+        text->callback([&, text_window, text_element, text_delay]() {
             if (!dependencies.mac_background_text) {
                 io.err << "background cua text backend is not configured\n";
                 exit_code = 2;
@@ -3128,7 +3159,7 @@ int run(
         key->add_option("--snapshot-id", mac_background_key_options.snapshot_id, snapshot_help);
         key->add_option("--element-token", mac_background_key_options.element_token, token_help);
         key->add_option("--modifiers", mac_background_key_modifiers, "Comma or plus separated modifier keys");
-        if (bind) key->callback([&, key_window, key_element]() {
+        key->callback([&, key_window, key_element]() {
             if (!dependencies.mac_background_key) {
                 io.err << "background cua key backend is not configured\n";
                 exit_code = 2;
@@ -3159,7 +3190,7 @@ int run(
         auto* hotkey_element = hotkey->add_option("--element-index", mac_background_hotkey_options.element_index, index_help);
         hotkey->add_option("--snapshot-id", mac_background_hotkey_options.snapshot_id, snapshot_help);
         hotkey->add_option("--element-token", mac_background_hotkey_options.element_token, token_help);
-        if (bind) hotkey->callback([&, hotkey_window, hotkey_element]() {
+        hotkey->callback([&, hotkey_window, hotkey_element]() {
             if (!dependencies.mac_background_hotkey) {
                 io.err << "background cua hotkey backend is not configured\n";
                 exit_code = 2;
@@ -3199,7 +3230,7 @@ int run(
         drag->add_option("--steps", mac_background_drag_options.steps, "Number of drag interpolation steps");
         drag->add_option("--button", mac_background_drag_options.button, "left, right, or middle");
         drag->add_option("--modifiers", mac_background_drag_modifiers, "Comma or plus separated modifier keys");
-        if (bind) drag->callback([&, drag_window]() {
+        drag->callback([&, drag_window]() {
             if (!dependencies.mac_background_drag) {
                 io.err << "background cua drag backend is not configured\n";
                 exit_code = 2;
@@ -3228,7 +3259,7 @@ int run(
         draw->add_option("--max-segments", mac_background_draw_options.max_segments, "Maximum segments accepted from the point file");
         draw->add_option("--button", mac_background_draw_options.button, "left, right, or middle");
         draw->add_option("--modifiers", mac_background_draw_modifiers, "Comma or plus separated modifier keys");
-        if (bind) draw->callback([&, draw_duration]() {
+        draw->callback([&, draw_duration]() {
             if (!dependencies.mac_background_draw) {
                 io.err << "background cua draw backend is not configured\n";
                 exit_code = 2;
@@ -3246,7 +3277,7 @@ int run(
         auto* feedback = parent->add_subcommand("feedback", "Cua Driver visual agent-cursor feedback (an overlay, not the system pointer)");
         feedback->require_subcommand(1);
         auto* feedback_status = feedback->add_subcommand("status", "Print the session's agent-cursor state");
-        if (bind) feedback_status->callback([&]() {
+        feedback_status->callback([&]() {
             if (!dependencies.mac_background_feedback_status) {
                 io.err << "background cua feedback status backend is not configured\n";
                 exit_code = 2;
@@ -3257,7 +3288,7 @@ int run(
         auto* feedback_enable = feedback->add_subcommand("enable", "Show the session's agent cursor (--enabled false hides it)");
         feedback_enable->add_option("--enabled", mac_background_feedback_enable_options.enabled, "true (default) shows the overlay cursor, false hides it");
         auto* feedback_disable = feedback->add_subcommand("disable", "Hide the session's agent cursor");
-        if (bind) {
+        {
             for (auto [command, enable_options] : {std::pair{feedback_enable, &mac_background_feedback_enable_options},
                      std::pair{feedback_disable, &mac_background_feedback_disable_options}}) {
                 command->callback([&, enable_options]() {
@@ -3284,7 +3315,7 @@ int run(
         motion->add_option("--timing", motion_options.timing, "Driver 0.34+: native, fitts, fixed, relaxed, steady, calm or deliberate");
         auto* motion_turn = motion->add_option("--turn-radius", motion_options.turn_radius, "Minimum turning radius of the classic glide path, in points");
         motion->add_option("--effect", mac_background_feedback_motion_effects, "NAME=on|off|default for trail, glow, magnet, ripple or squish; repeat or comma-separate");
-        if (bind) motion->callback([&, motion_start, motion_end, motion_arc_size, motion_arc_flow, motion_spring, motion_glide, motion_dwell, motion_idle, motion_turn]() {
+        motion->callback([&, motion_start, motion_end, motion_arc_size, motion_arc_flow, motion_spring, motion_glide, motion_dwell, motion_idle, motion_turn]() {
             if (!dependencies.mac_background_feedback_motion) {
                 io.err << "background cua feedback motion backend is not configured\n";
                 exit_code = 2;
@@ -3329,7 +3360,7 @@ int run(
         auto* style_gradient = style->add_option("--gradient-colors", mac_background_feedback_style_gradient_colors, "Comma or plus separated CSS hex colors");
         auto* style_bloom = style->add_option("--bloom-color", mac_background_feedback_style_options.bloom_color, "CSS hex color for halo and focus rect");
         auto* style_image = style->add_option("--image-path", mac_background_feedback_style_options.image_path, "Path to PNG/JPEG/PDF/SVG cursor image, or empty path to clear");
-        if (bind) style->callback([&, style_gradient, style_bloom, style_image]() {
+        style->callback([&, style_gradient, style_bloom, style_image]() {
             if (!dependencies.mac_background_feedback_style) {
                 io.err << "background cua feedback style backend is not configured\n";
                 exit_code = 2;
@@ -3349,7 +3380,7 @@ int run(
         });
         auto* preset = feedback->add_subcommand("preset", "Apply a named visibility/motion preset (colors only on Drivers that still have custom styles)");
         preset->add_option("--name", mac_background_feedback_preset_options.name, "natural, fast, recording, or quiet");
-        if (bind) preset->callback([&]() {
+        preset->callback([&]() {
             if (!dependencies.mac_background_feedback_preset) {
                 io.err << "background cua feedback preset backend is not configured\n";
                 exit_code = 2;
@@ -3357,17 +3388,9 @@ int run(
             }
             exit_code = dependencies.mac_background_feedback_preset(mac_background_feedback_preset_options, io);
         });
-    };
+    }
 
-    auto* background_cua_alias = background->add_subcommand("cua", "Cua Driver target-routed background operations");
-    background_cua_alias->require_subcommand(1);
-    add_cua_operation_commands(background_cua_alias, false);
-
-    auto* mac_background = app.add_subcommand("cua-background", "Operate target apps through optional Cua Driver");
-    mac_background->group("");
-    mac_background->require_subcommand(1);
-
-    // Register the same native lifecycle/help surface for integrated and legacy aliases.
+    CuaControlOptions cua_catalog_options{.operation = "catalog"};
     CuaControlOptions cua_setup_options{.operation = "setup"};
     CuaControlOptions cua_update_options{.operation = "update"};
     CuaControlOptions cua_tools_options{.operation = "tools"};
@@ -3375,7 +3398,8 @@ int run(
     CuaControlOptions cua_call_options{.operation = "call"};
     CuaControlOptions cua_driver_options{.operation = "driver"};
     std::vector<std::unique_ptr<CuaControlOptions>> modern_cua_options;
-    auto register_cua_controls = [&](CLI::App* parent) {
+    {
+        auto* parent = background_cua;
         auto bind = [&](CLI::App* command, CuaControlOptions& options) {
             command->callback([&, option_ptr = &options]() {
                 if (!dependencies.cua_control) { io.err << "CUA control backend is not configured\n"; exit_code = 2; return; }
@@ -3389,17 +3413,22 @@ int run(
         auto* update = parent->add_subcommand("update", "Check the selected CUA release channel now (bypassing the Driver's cache); --apply installs the update");
         update->add_flag("--apply", cua_update_options.apply, "Apply the official update before a new workflow");
         bind(update, cua_update_options);
-        bind(parent->add_subcommand("tools", "List the installed native provider's tools"), cua_tools_options);
+        bind(parent->add_subcommand("catalog", "Show the installed Driver's CLI commands as JSON"), cua_catalog_options);
+        auto* tools = parent->add_subcommand("tools", "List the installed Driver's tools");
+        tools->add_flag("--json", cua_tools_options.json_schema, "Include tool schemas and Driver version");
+        bind(tools, cua_tools_options);
         auto* describe = parent->add_subcommand("describe", "Read the installed provider's exact JSON input schema");
         describe->add_option("tool", cua_describe_options.tool)->required();
+        describe->add_flag("--json", cua_describe_options.json_schema, "Return this tool's schema and annotations as JSON");
         bind(describe, cua_describe_options);
         auto* call = parent->add_subcommand("call", "Call any native provider tool with its full JSON arguments");
         call->add_option("tool", cua_call_options.tool)->required();
         auto* inline_json = call->add_option("--json", cua_call_options.json_arguments, "JSON object (use --file for long text)");
-        call->add_option("--file", cua_call_options.arguments_file, "UTF-8 JSON object file")->excludes(inline_json);
+        call->add_option("--file", cua_call_options.arguments_file, "UTF-8 JSON object file, or - for stdin")->excludes(inline_json);
         call->add_option("--output", cua_call_options.output_path, "Save the first returned image without modifying tool arguments");
         bind(call, cua_call_options);
         auto* driver = parent->add_subcommand("driver", "Pass arguments to cua-driver, e.g. driver -- channel status --json");
+        driver->add_flag("--stdio", cua_driver_options.stdio, "Connect stdin, stdout and stderr directly to the native command");
         driver->add_option("arguments", cua_driver_options.driver_arguments)->required()->expected(-1);
         bind(driver, cua_driver_options);
         auto modern_tool = [&](CLI::App* group, const std::string& verb, const std::string& tool, bool named_session) {
@@ -3407,7 +3436,7 @@ int run(
             options->operation = "call"; options->tool = tool; options->default_session = named_session;
             auto* command = group->add_subcommand(verb, "Native CUA " + tool + "; accepts its complete JSON schema");
             auto* json_option = command->add_option("--json", options->json_arguments, "Full provider JSON arguments");
-            command->add_option("--file", options->arguments_file, "UTF-8 JSON argument file")->excludes(json_option);
+            command->add_option("--file", options->arguments_file, "UTF-8 JSON argument file, or - for stdin")->excludes(json_option);
             command->add_option("--output", options->output_path, "Save first returned image");
             bind(command, *options);
             modern_cua_options.push_back(std::move(options));
@@ -3443,12 +3472,7 @@ int run(
             });
             modern_cua_options.push_back(std::move(options));
         }
-
-    };
-    register_cua_controls(background_cua_alias);
-    register_cua_controls(mac_background);
-
-    add_cua_operation_commands(mac_background, true);
+    }
 
     auto* permissions = app.add_subcommand("permissions", "Platform permission helper commands");
     permissions->require_subcommand(1);

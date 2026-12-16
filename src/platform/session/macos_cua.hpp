@@ -24,7 +24,7 @@ struct MacCuaLaunchOptions {
     std::string path;  // Windows executable path (launch_app `path`)
 };
 
-// Driver 0.39+ addresses an element only by element_token, whose value is `<snapshot_id>:<index>` (Driver 0.49.9 schema). An index is
+// Driver 0.39+ addresses an element only by element_token, whose value is `<snapshot_id>:<index>` (Driver 0.39-0.76 schema). An index is
 // therefore sent as the token of its own snapshot; an index without its snapshot, or an index that disagrees with an explicit token, is
 // rejected before dispatch (std::invalid_argument). Returns "" when no element was named.
 std::string cua_element_token(bool has_element_index, int element_index, const std::string& snapshot_id, const std::string& element_token);
@@ -83,7 +83,7 @@ struct MacCuaClickOptions {
     double x = 0.0;
     double y = 0.0;
     bool has_xy = false;
-    std::string button = "left";
+    std::string button; // empty lets the Driver default or provider JSON select the button
     std::vector<std::string> modifiers;
     std::string provider_json = "{}";
 };
