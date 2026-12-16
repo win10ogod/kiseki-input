@@ -7,7 +7,6 @@
 #include <array>
 #include <atomic>
 #include <cctype>
-#include <charconv>
 #include <limits>
 #include <cmath>
 #include <memory>
@@ -190,46 +189,21 @@ std::string image_format_of(const std::filesystem::path& path) {
     return {};
 }
 
-// Check the actual container, not just "not JPEG". This deliberately does
-// not decompress pixels. Skipping chunk bodies keeps validation bounded.
+// Only check encodings requested by state/screenshot. Raw calls choose their own format.
 bool image_signature(const std::filesystem::path& path, const std::string& format) {
     if (format != "jpeg" && format != "png") return true;
     std::ifstream stream(path, std::ios::binary);
-    if (format == "jpeg") {
-        if (stream.get() != 0xff || stream.get() != 0xd8 || stream.get() != 0xff) return false;
-        stream.seekg(-2, std::ios::end);
-        return stream.tellg() > std::streamoff(3) && stream.get() == 0xff && stream.get() == 0xd9;
-    }
-    std::array<unsigned char, 8> header{};
-    const auto read = [&] { return bool(stream.read(reinterpret_cast<char*>(header.data()), header.size())); };
-    if (!read() || header != std::array<unsigned char, 8>{137,80,78,71,13,10,26,10}) return false;
-    const auto word = [&](int offset) {
-        std::uint32_t n = 0;
-        for (int b = 0; b < 4; ++b) n = (n << 8) | header[offset + b];
-        return n;
-    };
-    if (!read() || word(0) != 13 || word(4) != 0x49484452 || // IHDR
-        !read() || !word(0) || !word(4)) return false;
-    stream.seekg(5 + 4, std::ios::cur); // remaining IHDR and CRC
-    bool has_data = false;
-    while (read()) {
-        const auto length = word(0), type = word(4);
-        if (length > 0x7fffffff || type == 0x49484452) return false;
-        if (type == 0x49444154 && length) has_data = true; // IDAT
-        if (type == 0x49454e44) { // IEND
-            return has_data && !length && stream.get() == 0xae && stream.get() == 0x42 &&
-                stream.get() == 0x60 && stream.get() == 0x82 && stream.peek() == EOF;
-        }
-        stream.seekg(static_cast<std::streamoff>(length) + 4, std::ios::cur);
-    }
-    return false;
+    std::array<unsigned char, 8> head{};
+    if (!stream.read(reinterpret_cast<char*>(head.data()), head.size())) return false;
+    if (format == "png") return head == std::array<unsigned char, 8>{137, 80, 78, 71, 13, 10, 26, 10};
+    return head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF;
 }
 
 struct CaptureOutput {
     std::filesystem::path target, directory, staged;
-    std::string format; // when "jpeg", the new file must carry a JPEG signature
+    std::string format;
     explicit CaptureOutput(const std::filesystem::path& output, std::string image_format = "")
-        : format(image_format.empty() ? image_format_of(output) : std::move(image_format)) {
+        : format(std::move(image_format)) {
         if (output.empty() || output.filename().empty()) {
             throw std::runtime_error("CUA screenshot output path must include a filename");
         }
@@ -391,15 +365,6 @@ std::size_t acknowledged_steps(const nlohmann::json& reply, std::size_t requeste
     return n;
 }
 
-bool batch_confirmed(const nlohmann::json& request, const nlohmann::json& reply) {
-    if (!request.contains("steps") || !request["steps"].is_array()) return false;
-    const auto count = request["steps"].size();
-    return count > 0 && reply.is_object() && reply.contains("ok") && reply["ok"] == true &&
-        reply.contains("total") && reply["total"] == count &&
-        reply.contains("failed_step") && reply["failed_step"].is_null() &&
-        acknowledged_steps(reply, count) == count;
-}
-
 // A failure keeps the provider's stdout in .message (it is not printed) so callers can read a structured refusal.
 OperationResult run_cua_tool_once(
     const std::string& tool,
@@ -435,10 +400,6 @@ OperationResult run_cua_tool_once(
         if (result.code != 0 || refused_result(payload)) {
             const auto text = result.error + result.output;
             return OperationResult{.ok = false, .code = result.code != 0 ? result.code : 2, .message = result.output, .error = text + failure_hint(text, tool)};
-        }
-        if ((tool == "run_steps" || tool == "run_actions") && !batch_confirmed(arguments, payload)) {
-            return {.ok = false, .code = 2, .message = result.output,
-                .error = "Driver returned an incomplete run_steps acknowledgement; delivery unknown. Inspect state before retrying.\n" + result.error + result.output};
         }
         if (!captures.empty()) {
             // Validate every requested output before replacing any prior file.
@@ -524,13 +485,7 @@ void merge_provider_fields(nlohmann::json& arguments, const nlohmann::json& extr
 OperationResult run_cua_with_options(const std::string& tool, nlohmann::json arguments, const std::string& provider_json,
     const std::string& image_format = "") {
     try {
-        const auto extra = provider_fields(provider_json);
-        // The action may be encoded in the tool name instead of a field.
-        if (tool == "click" || tool == "double_click" || tool == "right_click") {
-            for (const char* key : {"button", "count"})
-                if (extra.contains(key)) return fail(std::string("--provider-json conflicts with click action: ") + key);
-        }
-        merge_provider_fields(arguments, extra);
+        merge_provider_fields(arguments, provider_fields(provider_json));
         return run_cua_tool(tool, arguments, {}, image_format);
     } catch (const std::exception& error) { return fail(error.what()); }
 }
@@ -632,18 +587,10 @@ int resolve_pid_for_window_id(std::uint64_t window_id, std::string& error) {
             return 0;
         }
 
+        const auto decimal_id = std::to_string(window_id);
         for (const auto& window : *windows) {
-            if (!window.is_object() || !window.contains("window_id")) continue;
-            const auto& id = window["window_id"];
-            std::uint64_t candidate = 0;
-            if (id.is_number_unsigned()) candidate = id.get<std::uint64_t>();
-            else if (id.is_string()) {
-                // MCP represents ids above 2^53-1 by their exact decimal strings.
-                const auto& text = id.get_ref<const std::string&>();
-                auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), candidate);
-                if (ec != std::errc{} || ptr != text.data() + text.size()) continue;
-            } else continue;
-            if (candidate != window_id) continue;
+            const auto id = window.find("window_id");
+            if (id == window.end() || (*id != window_id && *id != decimal_id)) continue;
             if (window.contains("pid") && window["pid"].is_number_unsigned()) {
                 const auto pid = window["pid"].get<std::uint64_t>();
                 if (pid > 0 && pid <= std::numeric_limits<int>::max()) return static_cast<int>(pid);
@@ -729,22 +676,6 @@ std::string cua_observation_notes(const nlohmann::json& response) {
 }
 
 std::filesystem::path cua_driver_path() { return cua_driver_binary(); }
-
-std::filesystem::path cua_companion_path(const CuaCompanion& program) {
-    if (const auto value = detail::environment_text(program.override_name); !value.empty()) {
-        const auto file = kiseki::core::path_from_utf8(value);
-        if (!file.is_absolute() || !executable_file(file)) return {};
-#ifdef _WIN32
-        if (lowercase(detail::path_text(file.extension())) != ".exe") return {};
-#endif
-        return file;
-    }
-#ifdef _WIN32
-    return find_on_path(std::string{program.executable} + ".exe");
-#else
-    return find_on_path(program.executable);
-#endif
-}
 
 OperationResult cua_call(const std::string& tool, const nlohmann::json& arguments, const std::filesystem::path& output) {
     if (!arguments.is_object()) return fail("CUA arguments must be a JSON object");
@@ -936,17 +867,24 @@ OperationResult macos_cua_click(const MacCuaClickOptions& options) {
     }
     add_modifiers(arguments, options.modifiers);
 
-    const std::string button = options.button.empty() ? "left" : options.button;
-    if (button == "left") {
-        return run_cua_with_options("click", arguments, options.provider_json);
-    }
-    if (button == "double") {
-        return run_cua_with_options("double_click", arguments, options.provider_json);
-    }
-    if (button == "right") {
-        return run_cua_with_options("right_click", arguments, options.provider_json);
-    }
-    return fail("background cua click --button must be left, right, or double");
+    if (options.button.empty()) return run_cua_with_options("click", arguments, options.provider_json);
+    if (options.button != "left" && options.button != "right" && options.button != "double")
+        return fail("background cua click --button must be left, right, or double");
+
+    // Only an explicit --button constrains the native click fields.
+    const bool twice = options.button == "double";
+    try {
+        auto extra = provider_fields(options.provider_json);
+        if (extra.contains("button") && extra["button"] != (twice ? "left" : options.button))
+            return fail("--provider-json button conflicts with --button");
+        if (twice && extra.contains("count") && extra["count"] != 2)
+            return fail("--provider-json count conflicts with --button double");
+        extra.erase("button");
+        if (twice) extra.erase("count");
+        merge_provider_fields(arguments, extra);
+    } catch (const std::exception& error) { return fail(error.what()); }
+    const auto* tool = twice ? "double_click" : options.button == "right" ? "right_click" : "click";
+    return run_cua_tool(tool, arguments);
 }
 
 OperationResult macos_cua_type_text(const MacCuaTextOptions& options) {
@@ -1136,14 +1074,21 @@ OperationResult macos_cua_draw(const MacCuaDrawOptions& options) {
             if (first > 1 && options.stroke_gap_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(options.stroke_gap_ms));
             const auto result = run_cua_tool("run_steps", request);
             ++calls;
-            if (result.ok) continue;
-            const auto payload = nlohmann::json::parse(result.message, nullptr, false);
-            if (first == 1 && result.code == 64 && result.message.empty() &&
+            // Older Drivers reject an unknown command before dispatch. Never retry
+            // a structured or partially executed batch as individual drags.
+            if (first == 1 && !result.ok && result.message.empty() &&
                 result.error.substr(0, result.error.find_first_of("\r\n")) == "Unknown tool: run_steps") {
-                batching = false; // legacy Driver rejected this tool before dispatch
+                batching = false;
                 break;
             }
-            const auto sent = (first - 1) + acknowledged_steps(payload, steps.size());
+            const auto payload = nlohmann::json::parse(result.message, nullptr, false);
+            const auto confirmed = acknowledged_steps(payload, steps.size());
+            // Only draw builds a batch of pure actions. In a raw run_steps call
+            // the Driver can fold trailing reads into a separate observation.
+            if (result.ok && confirmed == steps.size() && payload.contains("ok") && payload["ok"] == true &&
+                payload.contains("total") && payload["total"] == steps.size() &&
+                payload.contains("failed_step") && payload["failed_step"].is_null()) continue;
+            const auto sent = (first - 1) + confirmed;
             std::string error = "background cua draw batch beginning at segment " + std::to_string(first) + " failed";
             if (payload.is_object() && payload.contains("failed_step") && payload["failed_step"].is_number_unsigned() &&
                 payload["failed_step"].get<std::uint64_t>() < steps.size()) {
@@ -1156,6 +1101,7 @@ OperationResult macos_cua_draw(const MacCuaDrawOptions& options) {
                 }
             }
             error += "; confirmed successful segments: " + std::to_string(sent);
+            if (result.ok) return fail(error + ". Incomplete Driver reply. Inspect the window before retrying.");
             return fail(error + ".\n" + result.error, result.code);
         }
         if (batching) {

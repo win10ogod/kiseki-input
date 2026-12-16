@@ -10,10 +10,6 @@ After installation, open a new terminal and run `kiseki --version`. To begin CUA
 
 The embedded configuration WebUI (`kiseki config-ui`) binds to loopback only by default (`--allow-non-loopback` is required for non-loopback interfaces) and enforces CSRF tokens plus `Host`/`Origin` validation. See [SECURITY.md](https://github.com/win10ogod/kiseki-input/blob/master/SECURITY.md) for the security architecture and checksum verification steps.
 
-Kiseki now targets the Cua Driver 0.76.4 source contract. `kiseki background cua catalog` prints the installed tools, CLI commands, schemas and routes. `kiseki background cua mcp` streams requests and responses directly. `call`, `tool` and tool shortcuts accept `--file -` for JSON on stdin. The optional Driver uses the selected official update channel.
-
-`kiseki cua providers` discovers optional Cua programs without running them. `kiseki cua catalog` and the SDK command families use the installed general Cua CLI. Lume, Spaces, Cua Bench, Cua-S1 and Cuabot launch only when explicitly invoked.
-
-Batch completion, session recovery, screenshot validation, macro preflight and teaching bundle writes now reject inconsistent results. Use a fresh output directory for a new recording. Linux desktop commands accept the same `--state-dir` throughout a workflow.
+The `background cua` CLI targets the Cua Driver 0.76.4 interface. It can query the installed CLI (`catalog`) and tool schemas (`tools --json`, `describe NAME --json`), read tool JSON from stdin (`--file -`) and opt in to direct streams (`driver --stdio -- ...`). Raw batches preserve final observations. `draw` checks the complete path before dispatch and reports only confirmed segments on failure. See the [CUA guide](cua.md).
 
 Read the [installation guide](https://github.com/win10ogod/kiseki-input/blob/master/docs/install.md) or open `share/kiseki/install.html` in your installation for step-by-step instructions, agent skill locations, and troubleshooting.

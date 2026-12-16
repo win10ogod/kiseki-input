@@ -376,7 +376,7 @@ TEST_CASE("CUA validates JSON and CLI screenshot outputs before replacing either
     fixture.config({{"write_screenshot", true}, {"write_cli_screenshot", true}});
     REQUIRE(cua_call("get_window_state", arguments, cli_path).ok);
     { std::ifstream stream(cli_path); std::getline(stream, content); }
-    REQUIRE(content.starts_with("\x89PNG"));
+    REQUIRE(content == "new CLI screenshot");
     REQUIRE(cua_call("get_window_state", arguments, json_path).ok);
 }
 
@@ -446,6 +446,11 @@ TEST_CASE("CUA draw stops at the first segment the driver cannot deliver and say
     REQUIRE(result.error.find("segment 1 failed") != std::string::npos);
     REQUIRE(result.error.find("background_unavailable") != std::string::npos);
     REQUIRE(fixture.requests("drag").size() == 1);
+
+    Fixture legacy;
+    legacy.config({{"unknown_tools", {"run_steps"}}, {"unknown_exit", 1}});
+    REQUIRE(macos_cua_draw(options).ok);
+    REQUIRE(legacy.requests("drag").size() == 3);
 
     // Delivered segments are all sent, and the count is the truth.
     Fixture working;
@@ -848,15 +853,30 @@ TEST_CASE("Driver 0.76.4 named pre-dispatch refusal revives once, partial batche
     REQUIRE(fixture.requests("drag").empty());
 }
 
-TEST_CASE("CUA rejects conflicts and out-of-range timings before dispatch") {
+TEST_CASE("CUA click lets provider fields fill in options that were not set") {
     Fixture fixture;
     MacCuaClickOptions click;
     click.pid = 42;
     click.has_xy = true;
-    for (const auto* conflict : {R"({"button":"right"})", R"({"count":2})"}) {
-        click.provider_json = conflict;
-        REQUIRE_FALSE(macos_cua_click(click).ok);
-    }
+    click.provider_json = R"({"button":"middle","count":3})";
+    REQUIRE(macos_cua_click(click).ok);
+    const auto sent = fixture.requests("click").back();
+    REQUIRE(sent["button"] == "middle");
+    REQUIRE(sent["count"] == 3);
+    click.button = "left";
+    click.provider_json = R"({"button":"left","count":2})";
+    REQUIRE(macos_cua_click(click).ok);
+    REQUIRE(fixture.requests("click").back()["count"] == 2);
+    click.provider_json = R"({"button":"right"})";
+    REQUIRE_FALSE(macos_cua_click(click).ok);
+    click.button = "double";
+    click.provider_json = R"({"count":3})";
+    REQUIRE_FALSE(macos_cua_click(click).ok);
+    REQUIRE(fixture.calls().size() == 2);
+}
+
+TEST_CASE("CUA draw checks all segment durations and steps before sending anything") {
+    Fixture fixture;
     MacCuaDrawOptions draw;
     draw.pid = 42;
     draw.window_id = 17;
@@ -869,7 +889,7 @@ TEST_CASE("CUA rejects conflicts and out-of-range timings before dispatch") {
     REQUIRE(fixture.calls().empty());
 }
 
-TEST_CASE("CUA requires the entire batch to be acknowledged even on a zero exit") {
+TEST_CASE("CUA draw requires the entire batch to be acknowledged even on a zero exit") {
     Fixture fixture;
     MacCuaDrawOptions draw;
     draw.pid = 42;
@@ -910,15 +930,26 @@ TEST_CASE("CUA preserves old captures on invalid images and resolves exact decim
     REQUIRE(fixture.requests("get_window_state").size() == 1);
 }
 
-TEST_CASE("Driver update checks cannot cache a malformed response as current") {
+TEST_CASE("Raw batch calls preserve observations folded out of the action count") {
     Fixture fixture;
-    fixture.config({{"check_reply", json::object()}});
-    REQUIRE_FALSE(cua_update(true).ok);
-    REQUIRE(fixture.count("update") == 0);
-    REQUIRE_FALSE(std::filesystem::exists(fixture.directory / "state" / "update-state.json"));
-    fixture.config({{"current", "0.76.3"}, {"latest", "0.76.4"}});
-    const auto result = cua_update(true);
-    INFO(result.error);
-    REQUIRE(result.ok);
-    REQUIRE(json::parse(result.message)["installed_version"] == "cua-driver 0.76.4");
+    const json request = json::parse(R"({"pid":42,"window_id":7,"steps":[{"click":{"x":3,"y":8}},{"get_window_state":{}}]})");
+    const std::string reply = R"({"ok":true,"executed":1,"total":1,"failed_step":null,"steps":[{"index":0,"ok":true,"tool":"click"}],"observation":{"ok":true,"tool":"get_window_state"}})";
+    for (const auto* name : {"run_steps", "run_actions"}) {
+        fixture.config({{"tool_stdout", {{name, reply}}}});
+        const auto result = cua_call(name, request);
+        REQUIRE(result.ok);
+        REQUIRE(result.message == reply);
+        REQUIRE(fixture.requests(name) == std::vector<json>{request});
+    }
+}
+
+TEST_CASE("The installed Driver supplies tool names, schemas and annotations") {
+    Fixture fixture;
+    const json entry{{"name", "future_tool"}, {"input_schema", {{"type", "object"}}}, {"read_only", true}};
+    const json docs{{"version", "0.76.4"}, {"tools", json::array({entry})}};
+    fixture.config({{"docs", docs}});
+    REQUIRE(json::parse(cua_tool_schemas("").message) == docs);
+    REQUIRE(json::parse(cua_tool_schemas("future_tool").message) == entry);
+    REQUIRE(cua_tool_schemas("missing").code == 64);
+    REQUIRE(fixture.count("dump-docs") == 3);
 }

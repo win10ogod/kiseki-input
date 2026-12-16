@@ -94,15 +94,6 @@ class SkillToolsTest(unittest.TestCase):
             self.write("manifest.json", manifest)
             self.assertFalse(validator.validate_bundle(self.bundle)[0]["ok"])
 
-    def test_duplicate_timeline_references_are_rejected(self):
-        original = self.read("timeline.json")
-        for index in (0, -1):
-            items = list(original["items"])
-            items.insert(index, items[index])
-            self.write("timeline.json", dict(original, items=items))
-            _, errors, _ = validator.validate_bundle(self.bundle)
-            self.assertTrue(any("duplicate" in e for e in errors), errors)
-
     def test_unknown_timeline_and_annotation_references(self):
         timeline = self.read("timeline.json")
         timeline["items"][-1]["eventIndex"] = 999

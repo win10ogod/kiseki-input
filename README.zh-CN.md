@@ -86,9 +86,7 @@ kiseki background cua text  --pid 123 --window-id 456 --element-token CURRENT_TO
 
 `state` 返回窗口的控件树（每行 `[N]`，token 为 `snapshot_id:N`），加 `--output` 时另存截图；点击和输入对着控件 token 做，操作后重新 `state` 确认结果。浏览器有专门的语义快照与动作：`kiseki background cua browser state|prepare|navigate|click|type|dialog|upload|download|pointer|select`。
 
-Kiseki 按 **Cua Driver 0.76.4** 的源码接口集成。`kiseki background cua catalog` 列出已安装版本的命令、工具、参数格式及对应指令。`tool 名称 --file -` 从标准输入读取 JSON，`mcp` 支持双向流。可用功能取决于平台、授权和扩展。详见[操作与更新说明](docs/cua.md)。
-
-`kiseki cua providers` 可以检查本机安装的上游程序。`kiseki cua catalog` 读取通用 Cua CLI 的命令和 MCP 目录。通过 `kiseki cua sandbox -- --help` 或 `kiseki cua spaces -- --help` 查看沙箱与 Spaces 指令。Lume、Bench、Cuabot、Cua-S1 等需另外安装和配置。
+Kiseki 以 **Cua Driver 0.76.4** 为参考版本。用 `kiseki background cua catalog` 查询已安装的原生命令，`tools --json` 列出工具，`describe NAME --json` 获取参数格式。可以通过 `call NAME --file -` 从管道传入 JSON。详见 [CUA 操作指南](docs/cua.md)。
 
 ## 教学录制
 

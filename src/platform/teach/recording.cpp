@@ -1,5 +1,4 @@
 #include "platform/teach/recording.hpp"
-#include "core/atomic_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +14,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -178,22 +176,32 @@ void ensure_private_dir(const std::filesystem::path& directory) {
 #endif
 }
 
-void write_text_file(const std::filesystem::path& path, std::string_view text) {
-    std::string error;
-    if (!kiseki::core::write_file_atomically(path, text, error))
-        throw std::runtime_error{error};
-}
-
 void write_json_file(const std::filesystem::path& path, const nlohmann::json& json) {
-    write_text_file(path, json.dump(2) + "\n");
+    std::error_code ec;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
+        throw std::runtime_error{"refusing to overwrite symlink " + path_to_utf8(path)};
+    }
+    std::ofstream file{path, std::ios::binary | std::ios::trunc};
+    if (!file) {
+        throw std::runtime_error{"failed to open " + path_to_utf8(path)};
+    }
+    file << json.dump(2) << '\n';
+    file.close();
+    restrict_file_mode(path);
 }
 
-void require_unused_output(const std::filesystem::path& directory) {
-    for (const char* name : {"manifest.json", "events.jsonl", "annotations.json", "frames.json",
-                             "actions.json", "timeline.json", "SKILL.md", "keyframes", "video_keyframes"}) {
-        if (std::filesystem::symlink_status(directory / name).type() != std::filesystem::file_type::not_found)
-            throw std::runtime_error{"teach record requires a fresh output directory: " + path_to_utf8(directory)};
+void write_text_file(const std::filesystem::path& path, std::string_view text) {
+    std::error_code ec;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
+        throw std::runtime_error{"refusing to overwrite symlink " + path_to_utf8(path)};
     }
+    std::ofstream file{path, std::ios::binary | std::ios::trunc};
+    if (!file) {
+        throw std::runtime_error{"failed to open " + path_to_utf8(path)};
+    }
+    file << text;
+    file.close();
+    restrict_file_mode(path);
 }
 
 std::filesystem::path absolute_path(const std::filesystem::path& path) {
@@ -845,10 +853,11 @@ OperationResult stop_active_recording(const ActiveRecording& active, std::uint32
     const auto started = Clock::now();
     const auto timeout = std::chrono::milliseconds{timeout_ms == 0 ? 30000 : timeout_ms};
     while (Clock::now() - started <= timeout) {
-        if (!std::filesystem::exists(active.state_file) || !process_alive(active.pid)) {
-            cleanup_state_if_current(active.state_file, active.output_directory);
-            if (!std::filesystem::is_regular_file(active.output_directory / "manifest.json"))
-                return fail("recording worker stopped without a completed bundle; log=" + path_to_utf8(active.log_file));
+        if (!std::filesystem::exists(active.state_file)) {
+            return ok("stopped teaching recording " + path_to_utf8(active.output_directory));
+        }
+        if (!process_alive(active.pid)) {
+            remove_file_if_exists(active.state_file);
             return ok("stopped teaching recording " + path_to_utf8(active.output_directory));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
@@ -1250,7 +1259,11 @@ void write_skill_file(
         if (c == '\r' || c == '\n') c = ' ';
     }
 
-    std::ostringstream file;
+    std::ofstream file{path, std::ios::binary | std::ios::trunc};
+    if (!file) {
+        throw std::runtime_error{"failed to open " + path_to_utf8(path)};
+    }
+
     file << "# " << clean_title << "\n\n";
     file << "This teaching bundle follows the action-sequence plus keyframe design: do not send a full video to a model when `actions.json`, `timeline.json`, and selected keyframes are enough.\n\n";
     file << "## Inputs\n\n";
@@ -1273,7 +1286,8 @@ void write_skill_file(
     file << "5. Inspect only the keyframes listed in `manifest.json` unless more visual detail is needed from `frames.json`.\n";
     file << "6. Apply `annotations.json` as frame/action-specific guidance.\n";
     file << "7. To turn this recording into a reusable Codex skill, use the repo skill `kiseki-teach-recording` and follow `references/skill-generation.md`; helper scripts validate and scaffold, while the LLM agent performs semantic compilation.\n";
-    write_text_file(path, file.str());
+    file.close();
+    restrict_file_mode(path);
 }
 
 struct FrameRecord {
@@ -1304,11 +1318,15 @@ std::optional<std::size_t> nearest_frame_at_or_before(
     if (frames.empty()) {
         return std::nullopt;
     }
-    // Frames are appended in monotonic capture order. Choose the last
-    // matching frame even when several share the same timestamp.
-    const auto next = std::upper_bound(frames.begin(), frames.end(), timestamp_ms,
-        [](std::uint64_t time, const FrameRecord& frame) { return time < frame.timestamp_ms; });
-    return next == frames.begin() ? 0 : static_cast<std::size_t>(next - frames.begin() - 1);
+    std::size_t selected = 0;
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        if (frames[index].timestamp_ms <= timestamp_ms) {
+            selected = index;
+        } else {
+            break;
+        }
+    }
+    return selected;
 }
 
 std::map<std::size_t, std::string> select_keyframes(
@@ -1329,16 +1347,32 @@ std::map<std::size_t, std::string> select_keyframes(
         if (!frame_index) {
             continue;
         }
-        selected.emplace(*frame_index, "action-anchor");
+        auto [iterator, inserted] = selected.emplace(*frame_index, "action-anchor");
+        if (!inserted && iterator->second == "interval") {
+            iterator->second = "action-anchor";
+        }
     }
 
-    const std::uint64_t interval = std::max<std::uint32_t>(minimum_interval_ms, 1);
+    const auto interval = std::max<std::uint32_t>(minimum_interval_ms, 1);
     for (std::size_t index = 0; index < frames.size(); ++index) {
-        const auto next = selected.lower_bound(index);
+        if (selected.contains(index)) {
+            continue;
+        }
         const auto timestamp = frames[index].timestamp_ms;
-        if (next != selected.end() && frames[next->first].timestamp_ms - timestamp < interval) continue;
-        if (next != selected.begin() && timestamp - frames[std::prev(next)->first].timestamp_ms < interval) continue;
-        selected.emplace_hint(next, index, "interval");
+        std::uint64_t previous_gap = interval + 1;
+        std::uint64_t next_gap = interval + 1;
+        for (const auto& [selected_index, reason] : selected) {
+            (void)reason;
+            const auto selected_timestamp = frames[selected_index].timestamp_ms;
+            if (selected_timestamp <= timestamp) {
+                previous_gap = std::min(previous_gap, timestamp - selected_timestamp);
+            } else {
+                next_gap = std::min(next_gap, selected_timestamp - timestamp);
+            }
+        }
+        if (previous_gap >= interval && next_gap >= interval) {
+            selected.emplace(index, "interval");
+        }
     }
     return selected;
 }
@@ -1548,7 +1582,6 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
 
     try {
         ensure_private_dir(output_directory);
-        require_unused_output(output_directory);
         ensure_private_dir(output_directory / "keyframes");
         remove_file_if_exists(stop_file);
 
@@ -1693,9 +1726,7 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
             events_file,
             event_index,
             event_count);
-        events_file.close();
-        if (!events_file)
-            throw std::runtime_error{"failed to finish events.jsonl"};
+        events_file.flush();
 
         const auto selected = select_keyframes(frames, event_index, options.video_keyframe_interval_ms);
         nlohmann::json frames_json{
@@ -1772,6 +1803,7 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
 
         write_json_file(output_directory / "frames.json", frames_json);
         write_json_file(output_directory / "actions.json", actions_json);
+        write_json_file(output_directory / "manifest.json", manifest);
         write_json_file(output_directory / "timeline.json", timeline);
         write_skill_file(
             output_directory / "SKILL.md",
@@ -1780,8 +1812,6 @@ OperationResult run_recording_worker_session(const RecordOptions& options) {
             frames.size(),
             manifest["keyframes"].size(),
             event_count);
-        // The manifest is the completion marker for readers.
-        write_json_file(output_directory / "manifest.json", manifest);
 
         remove_file_if_exists(stop_file);
 
@@ -1824,7 +1854,6 @@ OperationResult record_teaching_session(const RecordOptions& options) {
         }
         const auto log_file = default_log_file(output_directory);
         ensure_private_dir(output_directory);
-        require_unused_output(output_directory);
         remove_file_if_exists(stop_file);
 
         const auto pid = spawn_recording_worker(options, output_directory, absolute_path(state_file), stop_file, log_file);
@@ -1854,31 +1883,6 @@ OperationResult add_text_annotation(const AnnotateOptions& options) {
     }
 
     try {
-        if (options.has_frame_index) {
-            std::ifstream input{options.session_directory / "frames.json"};
-            nlohmann::json frames;
-            if (!(input >> frames) || !frames.contains("frames") || !frames["frames"].is_array())
-                return fail("invalid frames.json");
-            const auto& items = frames.at("frames");
-            if (options.frame_index < 0 || std::none_of(items.begin(), items.end(), [&](const auto& frame) {
-                    return frame.contains("index") && frame.at("index") == options.frame_index;
-                }))
-                return fail("unknown frame index");
-        }
-        if (options.has_event_index) {
-            std::ifstream input{options.session_directory / "events.jsonl"};
-            bool found = false;
-            for (std::string line; std::getline(input, line);) {
-                if (line.empty()) continue;
-                const auto event = nlohmann::json::parse(line);
-                if (event.contains("index") && event.at("index") == options.event_index) {
-                    found = true;
-                    break;
-                }
-            }
-            if (options.event_index < 0 || !found)
-                return fail("unknown event index");
-        }
         const auto path = options.session_directory / "annotations.json";
         auto annotations = read_annotations(path);
         nlohmann::json item{

@@ -50,11 +50,11 @@ export KISEKI_CUA_SESSION="kiseki-task-<short-id>"
 | `daemon is not running` | Run `"$kiseki_exe" background cua setup` (or check custom `KISEKI_CUA_SOCKET` owner) |
 | `screenshot_context_missing` | Run `background cua state --pid "$pid" --window-id "$win_id" --output "$run_dir/frame.png"` right before the `x/y` action |
 | Tree truncated or screenshot downscaled (stderr warning) | Re-run `state` with `--max-elements`, `--query`, `--timeout-ms`, `--full-output`, or `--max-image-dimension 0` |
-| Named session ended | A clear top-level refusal can revive the same session once. After an ambiguous result, check the target before repeating anything. |
-| New or changed Driver tool | `background cua catalog` → `describe <tool> --json` → `tool <tool> --file request.json`. For raw calls without session injection use `call`. Use `mcp` for live stdio. |
-| Browser semantic automation | `"$kiseki_exe" background cua browser state\|prepare\|navigate\|motion\|click\|type\|dialog\|upload\|download\|pointer\|select --json ...` |
+| Named session expired | Kiseki retries once on a direct session rejection. Check the window before retrying any partially executed action. |
+| Unknown argument or a new Driver tool | `"$kiseki_exe" background cua tools --json` → `describe <tool> --json` → `call <tool> --file request.json` (pass `session` inside JSON when needed). Older Drivers can use `tools` and `describe <tool>`. |
+| Browser semantic automation | `"$kiseki_exe" background cua browser state\|prepare\|navigate\|click\|type\|dialog\|upload\|download\|pointer\|select --json ...` |
 | Draw multi-segment path | `"$kiseki_exe" background cua draw ...` (each segment is a press-drag-release batched via `run_steps`; not one held stroke) |
-| Screenshot only (skip tree walk) | `"$kiseki_exe" background cua screenshot --pid "$pid" --window-id "$win_id" --output "$run_dir/win.png"` (`.jpg`/`--format jpeg` only where Driver supports it, check the installed schema) |
+| Screenshot only (skip tree walk) | `"$kiseki_exe" background cua screenshot --pid "$pid" --window-id "$win_id" --output "$run_dir/win.png"` (`.jpg`/`--format jpeg` only where Driver supports it, e.g. macOS 0.49.9) |
 | Agent cursor overlay / theme | `background cua feedback status\|enable\|disable\|motion\|preset`; themes via `cursor-theme -- list` and `theme --json '{"theme_id":"cua.default"}'` |
 | Skip / disable automatic updates | `--no-update` for one setup, or `KISEKI_CUA_AUTO_UPDATE=0`; exact pin via `KISEKI_CUA_DRIVER`, `CUA_DRIVER_RS_VERSION`, or `KISEKI_CUA_SOCKET` |
 
@@ -65,4 +65,4 @@ export KISEKI_CUA_SESSION="kiseki-task-<short-id>"
 - `setup`, `windows`, and `launch` prepare the workflow (install missing Driver over HTTPS TLS 1.2+, check updates at most once per 24 hours via cache, start daemon). `status` is read-only.
 - Kiseki-started installs/updates opt out of `cua-driver connect`, `cua-driver test`, shell PATH edits on update, and the Windows elevated logon task.
 - If `setup` reports a warning (e.g. offline update check), keep the warning in your report; an installed Driver remains usable.
-- Full contract and Driver 0.39–0.73+ details: [docs/cua.md](../../../docs/cua.md).
+- Full contract and Driver 0.76.4 details: [docs/cua.md](../../../docs/cua.md).

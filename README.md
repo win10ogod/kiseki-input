@@ -244,17 +244,14 @@ When you want target-routed background automation across macOS, Linux, or Window
 kiseki background cua setup
 kiseki background cua status
 kiseki background cua windows
-kiseki background cua catalog
-kiseki background cua describe get_window_state --json
+kiseki background cua tools
 kiseki background cua call get_window_state --file request.json
 ```
 
-- **Cua Driver 0.76.4 integration** — `catalog` reads the installed command and tool schemas. `tools --json` and `describe NAME --json` provide machine-readable discovery. `tool NAME --file -` accepts JSON from stdin. `mcp` and `driver -- ...` preserve live standard streams. Platform and extension availability comes from the installed Driver.
+- **Cua Driver 0.76.4** is the reference for this integration. Use `background cua catalog` for the installed Driver's CLI, `tools --json` for its tools, and `describe NAME --json` for a schema. Use `call NAME --file -` to pipe JSON to any installed tool.
 - **Workflow-boundary updates with full opt-out:** `setup`, `windows`, and `launch` install a missing official `cua-driver` and check for updates at workflow start; mid-workflow actions never restart the daemon. Set `KISEKI_CUA_AUTO_UPDATE=0`, `KISEKI_CUA_DRIVER`, or `CUA_DRIVER_RS_VERSION` to pin or disable automatic updates.
 
 See [docs/cua.md](docs/cua.md) for session workflows, snapshot tokens, Windows/Linux/macOS caveats, and environment variables.
-
-Use `kiseki cua providers` to find optional upstream executables. `kiseki cua catalog` reads the Cua SDK CLI catalog. `kiseki cua sandbox -- --help` and `kiseki cua spaces -- --help` show the installed commands. These optional routes use the upstream services directly.
 
 ---
 

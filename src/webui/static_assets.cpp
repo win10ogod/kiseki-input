@@ -47,7 +47,6 @@ std::string_view index_html() {
 
           <section>
             <h2>Input Defaults</h2>
-            <p>The CLI uses explicit operation modes and --backend. Backend and background preferences below are saved for clients only.</p>
             <label>Default backend
               <select name="input.defaultBackend">
                 <option value="background-window">background-window</option>
@@ -68,7 +67,7 @@ std::string_view index_html() {
             <label>Windows driver argument
               <input name="input.windowsDriverArgument" autocomplete="off" placeholder="DD DLL path or MouClassInputInjection process id">
             </label>
-            <label>Linux driver preference
+            <label>Linux driver
               <select name="input.linuxDriver">
                 <option>uinput</option>
               </select>
@@ -491,26 +490,21 @@ const annotationList = document.querySelector("#annotation-list");
 const csrfToken = document.querySelector('meta[name="kiseki-token"]')?.content || "";
 
 let config = null;
-let bundleGeneration = 0;
-let transcriptGeneration = 0;
-function emptyBundle() {
-  return {
-    files: new Map(),
-    manifest: null,
-    timeline: null,
-    events: [],
-    actions: [],
-    videoKeyframes: null,
-    annotations: [],
-    frameUrls: new Map(),
-    videoUrl: null,
-    audioUrl: null,
-    selectedFrame: null,
-    selectedEvent: null,
-    playTimer: null
-  };
-}
-let bundle = emptyBundle();
+let bundle = {
+  files: new Map(),
+  manifest: null,
+  timeline: null,
+  events: [],
+  actions: [],
+  videoKeyframes: null,
+  annotations: [],
+  frameUrls: new Map(),
+  videoUrl: null,
+  audioUrl: null,
+  selectedFrame: null,
+  selectedEvent: null,
+  playTimer: null
+};
 
 function field(name) {
   return form.elements[name];
@@ -608,27 +602,18 @@ async function loadConfig() {
   status.textContent = "";
 }
 
-let saving = false;
 async function saveConfig() {
-  if (saving || !config) return;
   const headers = {"Content-Type": "application/json"};
   if (csrfToken) headers["X-Kiseki-Token"] = csrfToken;
-  const sent = JSON.stringify(collect());
-  saving = save.disabled = true;
-  try {
-    const response = await fetch("/api/config", {method: "PUT", headers, body: sent});
-    const body = await readJsonResponse(response);
-    if (!response.ok) throw new Error(formatApiError(body, "Failed to save configuration"));
-    if (sent !== JSON.stringify(collect())) {
-      config = body;
-      status.textContent = "Saved. New edits are still unsaved.";
-      return;
-    }
-    populate(body);
-    status.textContent = "Saved";
-  } finally {
-    saving = save.disabled = false;
-  }
+  const response = await fetch("/api/config", {
+    method: "PUT",
+    headers,
+    body: JSON.stringify(collect())
+  });
+  const body = await readJsonResponse(response);
+  if (!response.ok) throw new Error(formatApiError(body, "Failed to save configuration"));
+  populate(body);
+  status.textContent = "Saved";
 }
 
 function setView(id) {
@@ -646,21 +631,21 @@ function normalizePath(path) {
   return path.replaceAll("\\", "/").replace(/^\/+/, "");
 }
 
-function addFileToMap(file, state) {
+function addFileToMap(file) {
   const full = normalizePath(file.webkitRelativePath || file.name);
-  state.files.set(full, file);
-  state.files.set(file.name, file);
+  bundle.files.set(full, file);
+  bundle.files.set(file.name, file);
   const parts = full.split("/");
   if (parts.length > 1) {
-    state.files.set(parts.slice(1).join("/"), file);
+    bundle.files.set(parts.slice(1).join("/"), file);
   }
 }
 
-function findFile(path, state = bundle) {
+function findFile(path) {
   if (!path) return null;
   const wanted = normalizePath(path);
-  if (state.files.has(wanted)) return state.files.get(wanted);
-  for (const [name, file] of state.files) {
+  if (bundle.files.has(wanted)) return bundle.files.get(wanted);
+  for (const [name, file] of bundle.files) {
     if (name.endsWith(`/${wanted}`)) return file;
   }
   return null;
@@ -810,16 +795,11 @@ function transcriptFromJson(json) {
 }
 
 async function renderTranscript(file) {
-  const generation = ++transcriptGeneration;
-  const text = await readTextFile(file);
-  if (generation === transcriptGeneration) displayTranscript(text);
-}
-
-function displayTranscript(text) {
-  if (!text) {
+  if (!file) {
     transcriptText.textContent = "";
     return;
   }
+  const text = await readTextFile(file);
   try {
     transcriptText.textContent = transcriptFromJson(JSON.parse(text));
   } catch {
@@ -872,8 +852,6 @@ function renderAnnotations() {
     const eventIndex = safeIndex(annotation.eventIndex);
     if (frameIndex !== null) target.push(`frame ${frameIndex}`);
     if (eventIndex !== null) target.push(`event ${eventIndex}`);
-    const actionIndex = safeIndex(annotation.actionIndex);
-    if (actionIndex !== null) target.push("action " + actionIndex);
     const title = document.createElement("strong");
     title.textContent = target.join(" / ");
     const body = document.createElement("p");
@@ -916,54 +894,7 @@ function downloadCurrentAnnotations() {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function readBundle(files) {
-  const next = emptyBundle();
-  for (const file of Array.from(files)) addFileToMap(file, next);
-  const lookup = (path) => findFile(path, next);
-  const manifestFile = lookup("manifest.json");
-  if (!manifestFile) throw new Error("manifest.json not found");
-  next.manifest = await readJsonFile(manifestFile);
-
-  const timelineFile = lookup(next.manifest.timelineFile || "timeline.json");
-  if (timelineFile) next.timeline = await readJsonFile(timelineFile);
-
-  const eventsFile = lookup(next.manifest.eventsFile || "events.jsonl");
-  if (eventsFile) next.events = parseEvents(await readTextFile(eventsFile));
-
-  const actionsFile = lookup(next.manifest.actionsFile || "actions.json");
-  if (actionsFile) {
-    const actions = await readJsonFile(actionsFile);
-    next.actions = Array.isArray(actions.actions) ? actions.actions : [];
-  }
-
-  const annotationsFile = lookup(next.manifest.annotationsFile || "annotations.json");
-  if (annotationsFile) {
-    const annotations = await readJsonFile(annotationsFile);
-    next.annotations = Array.isArray(annotations.annotations) ? annotations.annotations : [];
-  }
-
-  const instructionFile = lookup(next.manifest.instructionFile || "instruction.txt");
-  const instruction = await readTextFile(instructionFile);
-  const transcript = await readTextFile(lookup(next.manifest.media?.transcript));
-
-  const videoKeyframesFile = lookup(next.manifest.media?.videoKeyframes);
-  if (videoKeyframesFile) {
-    next.videoKeyframes = await readJsonFile(videoKeyframesFile);
-  }
-
-  return {next, instruction, transcript};
-}
-
 async function loadTeachingBundle(files) {
-  const generation = ++bundleGeneration;
-  let result;
-  try {
-    result = await readBundle(files);
-  } catch (error) {
-    if (generation === bundleGeneration) throw error;
-    return;
-  }
-  if (generation !== bundleGeneration) return;
   pauseFrameSequence();
   for (const url of bundle.frameUrls.values()) URL.revokeObjectURL(url);
   if (bundle.videoUrl) URL.revokeObjectURL(bundle.videoUrl);
@@ -971,12 +902,56 @@ async function loadTeachingBundle(files) {
   frameImage.removeAttribute("src");
   frameImage.alt = "";
   frameImage.style.display = "none";
-  bundle = result.next;
-  renderInstruction(result.instruction);
+  bundle = {
+    files: new Map(),
+    manifest: null,
+    timeline: null,
+    events: [],
+    actions: [],
+    videoKeyframes: null,
+    annotations: [],
+    frameUrls: new Map(),
+    videoUrl: null,
+    audioUrl: null,
+    selectedFrame: null,
+    selectedEvent: null,
+    playTimer: null
+  };
+  Array.from(files).forEach(addFileToMap);
+
+  const manifestFile = findFile("manifest.json");
+  if (!manifestFile) throw new Error("manifest.json not found");
+  bundle.manifest = await readJsonFile(manifestFile);
+
+  const timelineFile = findFile(bundle.manifest.timelineFile || "timeline.json");
+  if (timelineFile) bundle.timeline = await readJsonFile(timelineFile);
+
+  const eventsFile = findFile(bundle.manifest.eventsFile || "events.jsonl");
+  if (eventsFile) bundle.events = parseEvents(await readTextFile(eventsFile));
+
+  const actionsFile = findFile(bundle.manifest.actionsFile || "actions.json");
+  if (actionsFile) {
+    const actions = await readJsonFile(actionsFile);
+    bundle.actions = Array.isArray(actions.actions) ? actions.actions : [];
+  }
+
+  const annotationsFile = findFile(bundle.manifest.annotationsFile || "annotations.json");
+  if (annotationsFile) {
+    const annotations = await readJsonFile(annotationsFile);
+    bundle.annotations = Array.isArray(annotations.annotations) ? annotations.annotations : [];
+  }
+
+  const instructionFile = findFile(bundle.manifest.instructionFile || "instruction.txt");
+  renderInstruction(await readTextFile(instructionFile));
+
   setVideo(findFile(bundle.manifest.media?.video));
   setAudio(findFile(bundle.manifest.media?.audio));
-  ++transcriptGeneration;
-  displayTranscript(result.transcript);
+  await renderTranscript(findFile(bundle.manifest.media?.transcript));
+
+  const videoKeyframesFile = findFile(bundle.manifest.media?.videoKeyframes);
+  if (videoKeyframesFile) {
+    bundle.videoKeyframes = await readJsonFile(videoKeyframesFile);
+  }
 
   teachTitle.textContent = bundle.manifest.title || "Recorded teaching";
   const videoFrameCount = Array.isArray(bundle.videoKeyframes?.frames) ? bundle.videoKeyframes.frames.length : 0;

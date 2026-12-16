@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <cstdint>
 #include <functional>
 #include <iosfwd>
 #include <optional>
@@ -174,14 +175,12 @@ struct BackgroundDesktopStopOptions {
 struct BackgroundDesktopLaunchOptions {
     std::string display;
     std::string command;
-    std::filesystem::path state_directory;
 };
 
 struct BackgroundDesktopScreenshotOptions {
     std::string display;
     std::filesystem::path output_path;
     bool json = false;
-    std::filesystem::path state_directory;
 };
 
 struct BackgroundDesktopStatusOptions {
@@ -194,13 +193,11 @@ struct BackgroundDesktopTextOptions {
     std::string display;
     std::string text;
     std::filesystem::path text_file;
-    std::filesystem::path state_directory;
 };
 
 struct BackgroundDesktopKeyOptions {
     std::string display;
     std::string key;
-    std::filesystem::path state_directory;
 };
 
 struct BackgroundDesktopMouseOptions {
@@ -208,7 +205,6 @@ struct BackgroundDesktopMouseOptions {
     int x;
     int y;
     std::string click;
-    std::filesystem::path state_directory;
 };
 
 struct CuaControlOptions {
@@ -223,7 +219,7 @@ struct CuaControlOptions {
     int startup_wait_ms = 30000;
     bool default_session = false;
     bool json_schema = false;
-    std::string session;
+    bool stdio = false;
 };
 
 struct MacBackgroundStatusOptions {

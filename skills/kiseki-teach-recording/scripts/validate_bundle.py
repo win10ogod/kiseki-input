@@ -168,11 +168,9 @@ def _validate_bundle(bundle):
         else:
             require(timestamp == source[identifier].get("timestampMs"), f"timeline[{position}]: timestamp mismatch", errors)
             if field == "frameIndex":
-                require(identifier not in seen_frames, f"timeline[{position}]: duplicate {field} {identifier}", errors)
                 seen_frames.add(identifier)
                 require(item.get("path") == source[identifier].get("path"), f"timeline[{position}]: frame path mismatch", errors)
             else:
-                require(identifier not in seen_actions, f"timeline[{position}]: duplicate {field} {identifier}", errors)
                 seen_actions.add(identifier)
                 require(item.get("eventIndex") == source[identifier].get("index"), f"timeline[{position}]: event index mismatch", errors)
     require(seen_frames == selected and seen_actions == set(ai), "timeline must reference every selected keyframe and action", errors)

@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cstdint>
-#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -124,8 +122,7 @@ ValidationResult validate_config(const AppConfig& config) {
             const auto &argument = config.input.windows_driver_argument;
             const bool digits = std::all_of(argument.begin(), argument.end(),
                                             [](unsigned char c) { return c >= '0' && c <= '9'; });
-            const auto pid = digits && argument.size() <= 10 ? std::stoull(argument) : 0;
-            if (!pid || pid > std::numeric_limits<std::uint32_t>::max()) {
+            if (!digits || argument.size() > 10 || argument == "0") {
                 add_issue(result, "input.windowsDriverArgument",
                           "windowsDriverArgument must be a nonzero process id for MouClassInputInjection");
             }

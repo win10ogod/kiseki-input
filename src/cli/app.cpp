@@ -1,5 +1,4 @@
 #include "cli/app.hpp"
-#include "cli/cua_commands.hpp"
 
 #include <CLI/CLI.hpp>
 
@@ -10,8 +9,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <initializer_list>
 #include <iostream>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -281,9 +280,7 @@ nlohmann::json operation_modes_json() {
                 })},
                 {"coordinateSpace", "window-local screenshot coordinates when --window-id is used"},
                 {"verifyWith", "kiseki background cua screenshot or kiseki background cua state --output"},
-                {"catalog", "kiseki background cua catalog"},
-                {"driverReference", cua::reference_version},
-                {"limits", "Target-routed defaults only. Explicit foreground, desktop and raw Driver calls follow the provider's scope and may use the real pointer."},
+                {"limits", "Live support requires installed Cua Driver, platform permissions, and target action artifacts."},
             },
         })},
     };
@@ -877,18 +874,15 @@ bool optional_bool(const nlohmann::json& object, const char* key, bool fallback)
     return object.at(key).get<bool>();
 }
 
-TargetOptions required_target_options(const nlohmann::json& object) {
+TargetOptions optional_target_options(const nlohmann::json& object) {
     const int pid = optional_int(object, "targetPid", 0);
     if (pid < 0)
         throw std::runtime_error{"targetPid must be non-negative"};
-    const auto target = TargetOptions{
+    return TargetOptions{
         .title = optional_string(object, "targetTitle", ""),
         .pid = static_cast<std::uint32_t>(pid),
         .window_id = optional_string(object, "targetWindowId", ""),
     };
-    if (!target.pid && target.title.empty() && target.window_id.empty())
-        throw std::runtime_error{"background step requires targetTitle, targetPid or targetWindowId"};
-    return target;
 }
 
 void require_no_partial_mouse_position(const MacroStep& step) {
@@ -972,10 +966,8 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
             {"dx", "dy", "x", "y", "absolute", "click", "clickCount", "clickIntervalMs", "holdMs", "wheel", "hwheel"});
         if (step.type == "background-mouse") {
             fields({"targetTitle", "targetPid", "targetWindowId", "heldButtons", "receiverWindowId"});
-            step.target = required_target_options(step_json);
+            step.target = optional_target_options(step_json);
             step.held_buttons = optional_string(step_json, "heldButtons", "");
-            if (!kiseki::platform::input::held_buttons_supported(step.held_buttons))
-                throw std::runtime_error{"invalid heldButtons"};
             step.receiver_window_id = optional_string(step_json, "receiverWindowId", "");
             if (!step_json.contains("x") || !step_json.contains("y"))
                 throw std::runtime_error{"background-mouse requires x and y"};
@@ -999,8 +991,6 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
         step.absolute = optional_bool(step_json, "absolute", step.has_x && step.has_y);
         step.click = optional_string(step_json, "click", "none");
         require_no_partial_mouse_position(step);
-        if (step.has_x && !step.absolute)
-            throw std::runtime_error{"relative mouse movement requires dx and dy instead of x and y"};
         const std::set<std::string> clicks{"none",      "left",    "right",      "middle",   "x1",          "x2",
                                            "left-down", "left-up", "right-down", "right-up", "middle-down", "middle-up",
                                            "x1-down",   "x1-up",   "x2-down",    "x2-up"};
@@ -1021,7 +1011,7 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
         step.end_hold_ms = duration("endHoldMs");
         if (step.type == "background-drag") {
             fields({"targetTitle", "targetPid", "targetWindowId"});
-            step.target = required_target_options(step_json);
+            step.target = optional_target_options(step_json);
         } else {
             fields({"modifiers"});
             step.modifiers = optional_string(step_json, "modifiers", "");
@@ -1031,7 +1021,7 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
     } else if (step.type == "background-screenshot") {
         fields({"output", "targetTitle", "targetPid", "targetWindowId"});
         step.output_path = required_string(step_json, "output", "background-screenshot step");
-        step.target = required_target_options(step_json);
+        step.target = optional_target_options(step_json);
     } else if (step.type == "screenshot") {
         fields({"output"});
         step.output_path = required_string(step_json, "output", "screenshot step");
@@ -1042,11 +1032,6 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
         throw std::runtime_error{"unsupported macro step type: " + step.type};
     }
 
-    if (step.type == "screenshot" || step.type == "background-screenshot") {
-        const auto error = kiseki::platform::capture::image_output_path_error(step.output_path);
-        if (!error.empty())
-            throw std::runtime_error{error};
-    }
     for (const auto &[name, value] : step_json.items()) {
         if (!allowed.contains(name))
             throw std::runtime_error{context + " has unknown field '" + name + "'"};
@@ -1509,7 +1494,6 @@ Dependencies default_dependencies() {
                                                   kiseki::platform::session::BackgroundDesktopLaunchOptions{
                                                       .display = options.display,
                                                       .command = options.command,
-                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1519,7 +1503,6 @@ Dependencies default_dependencies() {
                                                 kiseki::platform::session::BackgroundDesktopScreenshotOptions{
                                                     .display = options.display,
                                                     .output_path = options.output_path,
-                                                    .state_directory = options.state_directory,
                                                 }),
                                             io, options.json);
             },
@@ -1529,7 +1512,6 @@ Dependencies default_dependencies() {
                                                   kiseki::platform::session::BackgroundDesktopTextOptions{
                                                       .display = options.display,
                                                       .text = options.text,
-                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1539,7 +1521,6 @@ Dependencies default_dependencies() {
                                                   kiseki::platform::session::BackgroundDesktopKeyOptions{
                                                       .display = options.display,
                                                       .key = options.key,
-                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1551,7 +1532,6 @@ Dependencies default_dependencies() {
                                                       .x = options.x,
                                                       .y = options.y,
                                                       .click = options.click,
-                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1566,65 +1546,22 @@ Dependencies default_dependencies() {
             },
         .cua_control = [](const CuaControlOptions& options, Io io) {
             using namespace kiseki::platform::session;
-            if (options.operation == "providers") return print_operation_result(cua_providers(), io);
-            if (options.operation == "companion")
-                return print_operation_result(cua_companion_stdio(options.tool, options.driver_arguments), io);
             if (options.operation == "setup") return print_operation_result(cua_setup(!options.no_update, options.startup_wait_ms), io);
             if (options.operation == "update") return print_operation_result(cua_update(options.apply), io);
-            if (options.operation == "driver") return print_operation_result(cua_driver_stdio(options.driver_arguments), io);
-            if (options.operation == "tools" && !options.json_schema) return print_operation_result(cua_driver_command({"list-tools"}), io);
-            if (options.operation == "describe" && !options.json_schema) return print_operation_result(cua_driver_command({"describe", options.tool}), io);
+            if (options.operation == "catalog") return print_operation_result(cua_driver_command({"dump-docs", "--type", "cli"}), io);
+            if (options.json_schema) return print_operation_result(cua_tool_schemas(options.tool), io);
+            if (options.operation == "tools") return print_operation_result(cua_driver_command({"list-tools"}), io);
+            if (options.operation == "describe") return print_operation_result(cua_driver_command({"describe", options.tool}), io);
+            if (options.operation == "driver") return print_operation_result(cua_driver_command(options.driver_arguments, options.stdio), io);
             try {
-                if (options.operation == "catalog" || options.json_schema) {
-                    auto result = cua_driver_command({"dump-docs", "--type", options.json_schema ? "mcp" : "all"});
-                    if (!result.ok) return print_operation_result(result, io);
-                    auto doc = nlohmann::json::parse(result.message);
-                    const auto& tools = options.json_schema ? doc.at("tools") : doc.at("mcp").at("tools");
-                    if (!tools.is_array()) throw std::runtime_error("invalid Driver tool catalog");
-                    if (options.operation == "describe") {
-                        for (const auto& tool : tools)
-                            if (tool.at("name") == options.tool) { io.out << tool.dump(2) << '\n'; return 0; }
-                        io.err << "Unknown tool: " << options.tool << '\n';
-                        return 64;
-                    }
-                    if (!options.json_schema) {
-                        auto& bridge = doc["kiseki"];
-                        bridge["reference_version"] = cua::reference_version;
-                        bridge["tool_routes"] = nlohmann::json::object();
-                        for (const auto& tool : tools) {
-                            const auto name = tool.at("name").get<std::string>();
-                            std::string route = "tool " + name;
-                            for (const auto& entry : cua::shortcuts) {
-                                if (name != entry.name) continue;
-                                route = *entry.group ? std::string(entry.group) + " " + entry.verb : entry.verb;
-                                break;
-                            }
-                            bridge["tool_routes"][name] = route;
-                        }
-                        bridge["cli_routes"] = nlohmann::json::object();
-                        for (const auto& command : doc.at("cli").at("commands")) {
-                            const auto name = command.at("name").get<std::string>();
-                            std::string route = "driver -- " + name;
-                            for (const auto& entry : cua::native_commands)
-                                if (name == entry.name) route = entry.verb;
-                            bridge["cli_routes"][name] = route;
-                        }
-                    }
-                    result.message = doc.dump(2);
-                    return print_operation_result(result, io);
-                }
-                auto arguments = [&]() {
-                    if (options.arguments_file.empty()) return nlohmann::json::parse(options.json_arguments);
-                    if (options.arguments_file == "-") return nlohmann::json::parse(std::cin);
+                nlohmann::json arguments;
+                if (options.arguments_file == "-") {
+                    arguments = nlohmann::json::parse(std::cin);
+                } else if (!options.arguments_file.empty()) {
                     std::ifstream file(options.arguments_file, std::ios::binary);
                     if (!file) throw std::runtime_error("cannot read CUA argument file: " + options.arguments_file.string());
-                    return nlohmann::json::parse(file);
-                }();
-                if (!arguments.is_object()) throw std::runtime_error("CUA arguments must be a JSON object");
-                if (!options.session.empty()) {
-                    if (arguments.contains("session")) throw std::runtime_error("--session conflicts with session in JSON");
-                    arguments["session"] = options.session;
-                }
+                    arguments = nlohmann::json::parse(file);
+                } else arguments = nlohmann::json::parse(options.json_arguments);
                 return print_operation_result(options.default_session ? cua_session_call(options.tool, arguments, options.output_path) : cua_call(options.tool, arguments, options.output_path), io);
             } catch (const std::exception& error) { io.err << error.what() << '\n'; return 2; }
         },
@@ -2139,7 +2076,7 @@ int run(
         .x = 0.0,
         .y = 0.0,
         .has_xy = false,
-        .button = "left",
+        .button = {},
         .modifiers = {},
     };
     MacBackgroundTextOptions mac_background_text_options{
@@ -2809,7 +2746,6 @@ int run(
 
     auto* background_desktop_launch = background_desktop->add_subcommand("launch", "Launch a command inside the background desktop");
     background_desktop_launch->add_option("--display", background_desktop_launch_options.display, "X11 display such as :99");
-    background_desktop_launch->add_option("--state-dir", background_desktop_launch_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_launch->add_option("--command", background_desktop_launch_options.command, "Shell command to launch")->required();
     background_desktop_launch->callback([&]() {
         if (!dependencies.background_desktop_launch) {
@@ -2835,7 +2771,6 @@ int run(
 
     auto* background_desktop_screenshot = background_desktop->add_subcommand("screenshot", "Capture the background desktop to an image file");
     background_desktop_screenshot->add_option("--display", background_desktop_screenshot_options.display, "X11 display such as :99");
-    background_desktop_screenshot->add_option("--state-dir", background_desktop_screenshot_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_screenshot->add_option("-o,--output", background_desktop_screenshot_options.output_path, "Output image path; .png writes PNG, .bmp writes BMP")->required();
     background_desktop_screenshot->add_flag("--json", background_desktop_screenshot_options.json, "Return capture metadata and pixel coordinates");
     background_desktop_screenshot->callback([&]() {
@@ -2849,7 +2784,6 @@ int run(
 
     auto* background_desktop_text = background_desktop->add_subcommand("text", "Type text into the background desktop");
     background_desktop_text->add_option("--display", background_desktop_text_options.display, "X11 display such as :99");
-    background_desktop_text->add_option("--state-dir", background_desktop_text_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_text->add_option("--text", background_desktop_text_options.text, "Text to type");
     background_desktop_text->add_option("--file", background_desktop_text_options.text_file, "UTF-8 text file to type");
     background_desktop_text->callback([&]() {
@@ -2877,7 +2811,6 @@ int run(
 
     auto* background_desktop_key = background_desktop->add_subcommand("key", "Tap a key in the background desktop");
     background_desktop_key->add_option("--display", background_desktop_key_options.display, "X11 display such as :99");
-    background_desktop_key->add_option("--state-dir", background_desktop_key_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_key->add_option("--key", background_desktop_key_options.key, "Key name")->required();
     background_desktop_key->callback([&]() {
         if (!dependencies.background_desktop_key) {
@@ -2890,7 +2823,6 @@ int run(
 
     auto* background_desktop_mouse = background_desktop->add_subcommand("mouse", "Move and optionally click in the background desktop");
     background_desktop_mouse->add_option("--display", background_desktop_mouse_options.display, "X11 display such as :99");
-    background_desktop_mouse->add_option("--state-dir", background_desktop_mouse_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_mouse->add_option("--x", background_desktop_mouse_options.x, "Background desktop X coordinate")->required();
     background_desktop_mouse->add_option("--y", background_desktop_mouse_options.y, "Background desktop Y coordinate")->required();
     background_desktop_mouse->add_option("--click", background_desktop_mouse_options.click, "none, left, right, middle, left-down, left-up, right-down, right-up, middle-down, or middle-up");
@@ -2967,7 +2899,6 @@ int run(
     background_desktop_stop_help->add_option("--state-dir", background_desktop_stop_options.state_directory, "Directory for background desktop state files");
     auto* background_desktop_launch_help = background_desktop_alias->add_subcommand("launch", "Launch a command inside the background desktop");
     background_desktop_launch_help->add_option("--display", background_desktop_launch_options.display, "X11 display such as :99");
-    background_desktop_launch_help->add_option("--state-dir", background_desktop_launch_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_launch_help->add_option("--command", background_desktop_launch_options.command, "Shell command to launch")->required();
     auto* background_desktop_status_help = background_desktop_alias->add_subcommand("status", "Report whether the Kiseki-started Xvfb display is running (read-only)");
     background_desktop_status_help->add_option("--display", background_desktop_status_options.display, "X11 display such as :99");
@@ -2975,27 +2906,26 @@ int run(
     background_desktop_status_help->add_flag("--json", background_desktop_status_options.json, "Print machine-readable status");
     auto* background_desktop_screenshot_help = background_desktop_alias->add_subcommand("screenshot", "Capture the background desktop to an image file");
     background_desktop_screenshot_help->add_option("--display", background_desktop_screenshot_options.display, "X11 display such as :99");
-    background_desktop_screenshot_help->add_option("--state-dir", background_desktop_screenshot_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_screenshot_help->add_option("-o,--output", background_desktop_screenshot_options.output_path, "Output image path; .png writes PNG, .bmp writes BMP")->required();
     background_desktop_screenshot_help->add_flag("--json", background_desktop_screenshot_options.json, "Return capture metadata and pixel coordinates");
     auto* background_desktop_text_help = background_desktop_alias->add_subcommand("text", "Type text into the background desktop");
     background_desktop_text_help->add_option("--display", background_desktop_text_options.display, "X11 display such as :99");
-    background_desktop_text_help->add_option("--state-dir", background_desktop_text_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_text_help->add_option("--text", background_desktop_text_options.text, "Text to type");
     background_desktop_text_help->add_option("--file", background_desktop_text_options.text_file, "UTF-8 text file to type");
     auto* background_desktop_key_help = background_desktop_alias->add_subcommand("key", "Tap a key in the background desktop");
     background_desktop_key_help->add_option("--display", background_desktop_key_options.display, "X11 display such as :99");
-    background_desktop_key_help->add_option("--state-dir", background_desktop_key_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_key_help->add_option("--key", background_desktop_key_options.key, "Key name")->required();
     auto* background_desktop_mouse_help = background_desktop_alias->add_subcommand("mouse", "Move and optionally click in the background desktop");
     background_desktop_mouse_help->add_option("--display", background_desktop_mouse_options.display, "X11 display such as :99");
-    background_desktop_mouse_help->add_option("--state-dir", background_desktop_mouse_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_mouse_help->add_option("--x", background_desktop_mouse_options.x, "Background desktop X coordinate")->required();
     background_desktop_mouse_help->add_option("--y", background_desktop_mouse_options.y, "Background desktop Y coordinate")->required();
     background_desktop_mouse_help->add_option("--click", background_desktop_mouse_options.click, "none, left, right, middle, left-down, left-up, right-down, right-up, middle-down, or middle-up");
 
-    // One command tree owns both help and dispatch, including global-option forms.
-    auto add_cua_operation_commands = [&](CLI::App* parent) {
+    // Help and dispatch share the same CUA commands.
+    auto* background_cua = background->add_subcommand("cua", "Cua Driver target-routed background operations");
+    background_cua->require_subcommand(1, 1);
+    {
+        auto* parent = background_cua;
         auto* status = parent->add_subcommand("status", "Check Cua Driver permissions and availability (read-only)");
         status->add_flag("--prompt", mac_background_status_options.prompt, "macOS: request missing Accessibility and Screen Recording permissions");
         status->callback([&]() {
@@ -3052,9 +2982,9 @@ int run(
         state->add_option("--window-id", mac_background_state_options.window_id, "Target Cua Driver window id")->required();
         state->add_option("-o,--output", mac_background_state_options.output_path, "Screenshot file (.png, or .jpg where the Driver offers JPEG); without it the read takes no screenshot");
         state->add_option("--query", mac_background_state_options.query, "Case-insensitive filter: matching rows plus their ancestors, original indices kept");
-        auto* state_max_elements = state->add_option("--max-elements", mac_background_state_max_elements, "Override the configured Driver element budget");
+        auto* state_max_elements = state->add_option("--max-elements", mac_background_state_max_elements, "Override the Driver tree-walk element budget");
         auto* state_max_depth = state->add_option("--max-depth", mac_background_state_max_depth, "Depth limit of the tree walk");
-        auto* state_timeout = state->add_option("--timeout-ms", mac_background_state_timeout_ms, "Override the configured Driver tree-walk budget in milliseconds");
+        auto* state_timeout = state->add_option("--timeout-ms", mac_background_state_timeout_ms, "Override the Driver tree-walk time budget in milliseconds");
         auto* state_image = state->add_option("--max-image-dimension", mac_background_state_max_image_dimension, "Screenshot long-edge limit in pixels; 0 = native resolution (default: the Driver's configured cap)");
         state->add_option("--tree-format", mac_background_state_options.tree_format, "markdown (Driver default), elements (per-row element_token and frame) or both");
         state->add_option("--since", mac_background_state_options.since, "snapshot_id (or latest) of an earlier read of this window: return only what changed");
@@ -3108,7 +3038,7 @@ int run(
         click->add_option("--element-token", mac_background_click_options.element_token, token_help);
         auto* click_x = click->add_option("--x", mac_background_click_options.x, "Window-local screenshot pixel X");
         auto* click_y = click->add_option("--y", mac_background_click_options.y, "Window-local screenshot pixel Y");
-        click->add_option("--button", mac_background_click_options.button, "left, right, or double");
+        click->add_option("--button", mac_background_click_options.button, "left (default), right, or double");
         click->add_option("--modifiers", mac_background_click_modifiers, "Comma or plus separated modifier keys");
         click->callback([&, click_window, click_element, click_x, click_y]() {
             if (!dependencies.mac_background_click) {
@@ -3431,20 +3361,18 @@ int run(
             }
             exit_code = dependencies.mac_background_feedback_preset(mac_background_feedback_preset_options, io);
         });
-    };
+    }
 
-    auto* background_cua = background->add_subcommand("cua", "Native Driver tools and transports; check catalog for installed support");
-    background_cua->require_subcommand(1, 1);
-    add_cua_operation_commands(background_cua);
-
+    CuaControlOptions cua_catalog_options{.operation = "catalog"};
     CuaControlOptions cua_setup_options{.operation = "setup"};
     CuaControlOptions cua_update_options{.operation = "update"};
     CuaControlOptions cua_tools_options{.operation = "tools"};
     CuaControlOptions cua_describe_options{.operation = "describe"};
-    CuaControlOptions cua_catalog_options{.operation = "catalog"};
+    CuaControlOptions cua_call_options{.operation = "call"};
     CuaControlOptions cua_driver_options{.operation = "driver"};
     std::vector<std::unique_ptr<CuaControlOptions>> modern_cua_options;
-    auto register_cua_controls = [&](CLI::App* parent) {
+    {
+        auto* parent = background_cua;
         auto bind = [&](CLI::App* command, CuaControlOptions& options) {
             command->callback([&, option_ptr = &options]() {
                 if (!dependencies.cua_control) { io.err << "CUA control backend is not configured\n"; exit_code = 2; return; }
@@ -3458,51 +3386,55 @@ int run(
         auto* update = parent->add_subcommand("update", "Check the selected CUA release channel now (bypassing the Driver's cache); --apply installs the update");
         update->add_flag("--apply", cua_update_options.apply, "Apply the official update before a new workflow");
         bind(update, cua_update_options);
-        bind(parent->add_subcommand("catalog", std::string{"Live Driver CLI and MCP schemas with Kiseki routes, reference "} + cua::reference_version), cua_catalog_options);
-        auto* tools = parent->add_subcommand("tools", "List installed Driver tools");
-        tools->add_flag("--json", cua_tools_options.json_schema, "Return live MCP schemas and annotations");
+        bind(parent->add_subcommand("catalog", "Show the installed Driver's CLI commands as JSON"), cua_catalog_options);
+        auto* tools = parent->add_subcommand("tools", "List the installed Driver's tools");
+        tools->add_flag("--json", cua_tools_options.json_schema, "Include tool schemas and Driver version");
         bind(tools, cua_tools_options);
         auto* describe = parent->add_subcommand("describe", "Read the installed provider's exact JSON input schema");
         describe->add_option("tool", cua_describe_options.tool)->required();
-        describe->add_flag("--json", cua_describe_options.json_schema, "Return the complete tool entry as JSON");
+        describe->add_flag("--json", cua_describe_options.json_schema, "Return this tool's schema and annotations as JSON");
         bind(describe, cua_describe_options);
+        auto* call = parent->add_subcommand("call", "Call any native provider tool with its full JSON arguments");
+        call->add_option("tool", cua_call_options.tool)->required();
+        auto* inline_json = call->add_option("--json", cua_call_options.json_arguments, "JSON object (use --file for long text)");
+        call->add_option("--file", cua_call_options.arguments_file, "UTF-8 JSON object file, or - for stdin")->excludes(inline_json);
+        call->add_option("--output", cua_call_options.output_path, "Save the first returned image without modifying tool arguments");
+        bind(call, cua_call_options);
         auto* driver = parent->add_subcommand("driver", "Pass arguments to cua-driver, e.g. driver -- channel status --json");
+        driver->add_flag("--stdio", cua_driver_options.stdio, "Connect stdin, stdout and stderr directly to the native command");
         driver->add_option("arguments", cua_driver_options.driver_arguments)->required()->expected(-1);
         bind(driver, cua_driver_options);
         auto modern_tool = [&](CLI::App* group, const std::string& verb, const std::string& tool, bool named_session) {
             auto options = std::make_unique<CuaControlOptions>();
             options->operation = "call"; options->tool = tool; options->default_session = named_session;
-            auto* command = group->add_subcommand(verb, tool.empty()
-                ? (named_session ? "Call any tool using the Kiseki session" : "Call any tool with unchanged JSON")
-                : "Native CUA " + tool + " (availability depends on the installed Driver)");
-            if (tool.empty()) command->add_option("tool", options->tool)->required();
-            command->add_option("--session", options->session, "Explicit session, mutually exclusive with JSON session");
+            auto* command = group->add_subcommand(verb, "Native CUA " + tool + "; accepts its complete JSON schema");
             auto* json_option = command->add_option("--json", options->json_arguments, "Full provider JSON arguments");
-            command->add_option("--file", options->arguments_file, "UTF-8 JSON file, or - for stdin")->excludes(json_option);
+            command->add_option("--file", options->arguments_file, "UTF-8 JSON argument file, or - for stdin")->excludes(json_option);
             command->add_option("--output", options->output_path, "Save first returned image");
             bind(command, *options);
             modern_cua_options.push_back(std::move(options));
         };
-        modern_tool(parent, "call", "", false);
-        modern_tool(parent, "tool", "", true);
-        std::map<std::string, CLI::App*> groups;
-        for (const auto& entry : cua::shortcuts) {
-            CLI::App* group = parent;
-            if (*entry.group) {
-                auto& child = groups[entry.group];
-                if (!child) {
-                    child = parent->add_subcommand(entry.group, "Native CUA tools with complete JSON arguments");
-                    child->require_subcommand(1, 1);
-                }
-                group = child;
-            }
-            modern_tool(group, entry.verb, entry.name, entry.named);
-        }
-        for (const auto& entry : cua::native_commands) {
-            const auto* family = entry.name;
+        auto* browser = parent->add_subcommand("browser", "Exactly-bound browser targets, semantic snapshots and actions");
+        browser->require_subcommand(1);
+        for (const auto& [verb, tool] : std::vector<std::pair<std::string, std::string>>{
+            {"state", "get_browser_state"}, {"prepare", "browser_prepare"}, {"navigate", "browser_navigate"},
+            {"click", "browser_click"}, {"type", "browser_type"}, {"dialog", "browser_dialog"},
+            {"upload", "browser_set_input_files"}, {"download", "browser_download"}, {"pointer", "browser_pointer"},
+            {"select", "browser_select"}})
+            modern_tool(browser, verb, tool, true);
+        auto* sessions = parent->add_subcommand("session", "Named CUA session lifecycle and state");
+        sessions->require_subcommand(1);
+        for (const auto& [verb, tool] : std::vector<std::pair<std::string, std::string>>{
+            {"start", "start_session"}, {"get", "get_session"}, {"list", "list_sessions"}, {"end", "end_session"}})
+            modern_tool(sessions, verb, tool, verb != "list");
+        modern_tool(parent, "visual-regions", "parse_visual_regions", true);
+        modern_tool(parent, "theme", "set_agent_cursor_theme", true);
+        modern_tool(parent, "guide", "get_guide", false);
+        modern_tool(parent, "health", "health_report", false);
+        for (const auto* family : {"recording", "extension", "cursor-theme", "cursor", "manifest", "doctor", "skills", "history", "perception", "config"}) {
             auto options = std::make_unique<CuaControlOptions>();
             options->operation = "driver";
-            auto* command = parent->add_subcommand(entry.verb, std::string("Forward cua-driver ") + family + " with live stdio; place flags after --");
+            auto* command = parent->add_subcommand(family, "Forward native CUA CLI arguments; place flags after --");
             command->add_option("arguments", options->driver_arguments)->expected(-1);
             auto* selected = options.get();
             command->callback([&, selected, family]() {
@@ -3513,37 +3445,7 @@ int run(
             });
             modern_cua_options.push_back(std::move(options));
         }
-
-    };
-    register_cua_controls(background_cua);
-
-    // The general Cua SDK CLI and companion products can operate on remote
-    // resources. Keep these explicit commands outside local background input.
-    auto* ecosystem = app.add_subcommand("cua", "Optional Cua CLI, Spaces, sandboxes, VMs, benchmarks and agents");
-    ecosystem->require_subcommand(1, 1);
-    auto companion = [&](const char* verb, std::string help, const char* provider,
-                         std::vector<std::string> prefix, bool accept_args = true) {
-        auto request = std::make_unique<CuaControlOptions>();
-        request->operation = provider ? "companion" : "providers";
-        if (provider) request->tool = provider;
-        auto* selected = request.get();
-        auto* command = ecosystem->add_subcommand(verb, std::move(help));
-        if (accept_args) command->add_option("arguments", selected->driver_arguments)->expected(-1);
-        command->callback([&, selected, prefix = std::move(prefix)]() {
-            if (!dependencies.cua_control) { io.err << "CUA control backend is not configured\n"; exit_code = 2; return; }
-            auto options = *selected;
-            options.driver_arguments.insert(options.driver_arguments.begin(), prefix.begin(), prefix.end());
-            exit_code = dependencies.cua_control(options, io);
-        });
-        modern_cua_options.push_back(std::move(request));
-    };
-    companion("providers", "List installed Cua programs as JSON without running them", nullptr, {}, false);
-    companion("catalog", "Read the installed Cua SDK CLI and MCP catalog", "cli", {"dump-docs", "--type", "all"}, false);
-    for (const auto& program : kiseki::platform::session::cua_companions)
-        companion(program.route, std::string{program.description} + " (use -- before flags)", program.route, {});
-    for (const auto* family : cua::cli_families)
-        companion(family, std::string{"Forward cua "} + family + " (use -- before flags)", "cli", {family});
-
+    }
 
     auto* permissions = app.add_subcommand("permissions", "Platform permission helper commands");
     permissions->require_subcommand(1);

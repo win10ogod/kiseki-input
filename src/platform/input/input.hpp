@@ -90,7 +90,6 @@ bool system_input_available();
 bool driver_input_available();
 bool background_window_input_available();
 
-bool held_buttons_supported(const std::string &buttons);
 bool key_supported(const std::string &key);
 OperationResult key_action(const std::string &key, bool down, const std::string &backend = "auto",
                            bool cleanup_only = false);

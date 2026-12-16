@@ -83,7 +83,7 @@ struct MacCuaClickOptions {
     double x = 0.0;
     double y = 0.0;
     bool has_xy = false;
-    std::string button = "left";
+    std::string button; // empty lets the Driver default or provider JSON select the button
     std::vector<std::string> modifiers;
     std::string provider_json = "{}";
 };

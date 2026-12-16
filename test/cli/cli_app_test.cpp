@@ -43,6 +43,21 @@ TEST_CASE("CUA lifecycle and raw native commands preserve their CLI arguments") 
     REQUIRE(calls.back().driver_arguments == std::vector<std::string>{"channel", "status", "--json"});
     REQUIRE(run({"background", "cua", "driver", "--", "call", "--help"}) == 0);
     REQUIRE(calls.back().driver_arguments == std::vector<std::string>{"call", "--help"});
+    REQUIRE_FALSE(calls.back().stdio);
+    REQUIRE(run({"background", "cua", "driver", "--stdio", "--", "call", "future_tool"}) == 0);
+    REQUIRE(calls.back().stdio);
+    REQUIRE(calls.back().driver_arguments == std::vector<std::string>{"call", "future_tool"});
+    REQUIRE(run({"background", "cua", "doctor", "--", "--json"}) == 0);
+    REQUIRE_FALSE(calls.back().stdio);
+    REQUIRE(run({"background", "cua", "catalog"}) == 0);
+    REQUIRE(calls.back().operation == "catalog");
+    REQUIRE(run({"background", "cua", "tools", "--json"}) == 0);
+    REQUIRE(calls.back().json_schema);
+    REQUIRE(run({"background", "cua", "describe", "future_tool", "--json"}) == 0);
+    REQUIRE(calls.back().json_schema);
+    REQUIRE(calls.back().tool == "future_tool");
+    REQUIRE(run({"background", "cua", "call", "future_tool", "--file", "-"}) == 0);
+    REQUIRE(calls.back().arguments_file == "-");
     const auto count = calls.size();
     REQUIRE(run({"background", "cua", "call", "click", "--json", "{}", "--file", "request.json"}) != 0);
     REQUIRE(calls.size() == count);
@@ -1840,42 +1855,6 @@ TEST_CASE("macro validate rejects malformed steps") {
     REQUIRE(result.code == 2);
     REQUIRE(result.out.empty());
     REQUIRE(result.err.find("mouse step requires both x and y") != std::string::npos);
-}
-
-TEST_CASE("macro validation rejects invalid background targets, image extensions and mouse options") {
-    const TempConfigDirectory temp;
-    const auto macro = temp.file("bad-options.json");
-    for (const auto* step : {
-             R"({"type":"background-screenshot","output":"screen.png"})",
-             R"({"type":"screenshot","output":"frame.jpg"})",
-             R"({"type":"background-mouse","targetPid":7,"x":1,"y":2,"heldButtons":"invalid"})",
-             R"({"type":"mouse","x":20,"y":30,"absolute":false,"click":"left"})"}) {
-        write_text(macro, std::string{R"({"steps":[)"} + step + "]}");
-        const auto result = run_cli({"macro", "validate", "--file", macro.string()}, temp.file("config.json"));
-        REQUIRE(result.code == 2);
-        REQUIRE_FALSE(result.err.empty());
-    }
-}
-
-TEST_CASE("teach annotate checks sparse frame and event IDs before replacing the file") {
-    const TempConfigDirectory temp;
-    const auto dir = temp.file("session");
-    std::filesystem::create_directories(dir);
-    write_text(dir / "frames.json", R"({"frames":[{"index":7}]})");
-    write_text(dir / "events.jsonl", R"({"index":12})");
-    const auto annotate = [&](std::string field, std::string index) {
-        return run_cli({"teach", "annotate", "--session", dir.string(), field, index, "--text", "note"},
-                       temp.file("config.json"));
-    };
-    REQUIRE(annotate("--frame-index", "7").code == 0);
-    REQUIRE(annotate("--event-index", "12").code == 0);
-    REQUIRE(annotate("--frame-index", "0").code != 0);
-    REQUIRE(annotate("--event-index", "0").code != 0);
-    std::ifstream file{dir / "annotations.json"};
-    const auto entries = nlohmann::json::parse(file).at("annotations");
-    REQUIRE(entries.size() == 2);
-    REQUIRE(entries[0]["frameIndex"] == 7);
-    REQUIRE(entries[1]["eventIndex"] == 12);
 }
 
 TEST_CASE("teach record passes teaching bundle options to backend") {

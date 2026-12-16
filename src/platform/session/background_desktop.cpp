@@ -804,7 +804,7 @@ OperationResult launch_in_background_desktop(const BackgroundDesktopLaunchOption
     }
 
 #ifndef _WIN32
-    const auto auth_file = auth_file_for(state_directory_or_default(options.state_directory), options.display);
+    const auto auth_file = auth_file_for(default_state_directory(), options.display);
     std::error_code ec;
     const bool has_auth = std::filesystem::is_regular_file(auth_file, ec);
     const std::string auth_str = has_auth ? auth_file.string() : "";
@@ -839,10 +839,6 @@ OperationResult launch_in_background_desktop(const BackgroundDesktopLaunchOption
         }
         close(pid_pipe[1]);
         close_extra_fds();
-        // Keep native Wayland clients on the requested X11 desktop.
-        unsetenv("WAYLAND_DISPLAY");
-        unsetenv("WAYLAND_SOCKET");
-        setenv("XDG_SESSION_TYPE", "x11", 1);
         setenv("DISPLAY", options.display.c_str(), 1);
         if (has_auth) {
             setenv("XAUTHORITY", auth_str.c_str(), 1);
@@ -886,7 +882,7 @@ CaptureResult screenshot_background_desktop(const BackgroundDesktopScreenshotOpt
 #ifndef _WIN32
     // Capture only the isolated display with its private Xauthority cookie: never
     // fall back to $DISPLAY or the Wayland portal, which would capture the real desktop.
-    ScopedDisplay display{options.display, auth_file_for(state_directory_or_default(options.state_directory), options.display)};
+    ScopedDisplay display{options.display, auth_file_for(default_state_directory(), options.display)};
     if (!display.active()) {
         return fail_capture(options.output_path, "failed to select background DISPLAY");
     }
@@ -913,7 +909,7 @@ OperationResult text_background_desktop(const BackgroundDesktopTextOptions& opti
     }
 
 #ifndef _WIN32
-    ScopedDisplay display{options.display, auth_file_for(state_directory_or_default(options.state_directory), options.display)};
+    ScopedDisplay display{options.display, auth_file_for(default_state_directory(), options.display)};
     if (!display.active()) {
         return fail("failed to select background DISPLAY");
     }
@@ -934,7 +930,7 @@ OperationResult key_background_desktop(const BackgroundDesktopKeyOptions& option
     }
 
 #ifndef _WIN32
-    ScopedDisplay display{options.display, auth_file_for(state_directory_or_default(options.state_directory), options.display)};
+    ScopedDisplay display{options.display, auth_file_for(default_state_directory(), options.display)};
     if (!display.active()) {
         return fail("failed to select background DISPLAY");
     }
@@ -955,7 +951,7 @@ OperationResult mouse_background_desktop(const BackgroundDesktopMouseOptions& op
     }
 
 #ifndef _WIN32
-    ScopedDisplay display{options.display, auth_file_for(state_directory_or_default(options.state_directory), options.display)};
+    ScopedDisplay display{options.display, auth_file_for(default_state_directory(), options.display)};
     if (!display.active()) {
         return fail("failed to select background DISPLAY");
     }

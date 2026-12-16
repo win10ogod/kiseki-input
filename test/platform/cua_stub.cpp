@@ -26,19 +26,12 @@ int main(int argc, char** argv) {
     json config;
     std::ifstream(directory / "config.json") >> config;
     std::vector<std::string> args(argv + 1, argv + argc);
-    if (!args.empty() && args[0] == "mcp") {
-        // A request must be answered before the client closes stdin.
-        for (std::string line; std::getline(std::cin, line);)
-            std::cout << line << std::endl;
-        return config.value("exit_code", 0);
-    }
     std::string input{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
     json environment = json::object();
     for (const auto* name : {"CUA_DRIVER_NO_CONNECT", "CUA_DRIVER_NO_TEST", "CUA_DRIVER_NO_MODIFY_PATH", "CUA_DRIVER_RS_NO_MODIFY_PATH"})
         if (const auto* value = std::getenv(name)) environment[name] = value;
     std::ofstream(directory / "calls.jsonl", std::ios::app) << json{{"args", args}, {"stdin", input}, {"env", environment}}.dump() << '\n';
     if (args.empty()) return 2;
-    if (config.value("argv_only", false)) return 0;
     auto current = config.value("current", "0.24.0");
     if (std::ifstream version(directory / "version"); version) std::getline(version, current);
     const auto unknown = [&](const std::string& tool) {
@@ -47,13 +40,11 @@ int main(int argc, char** argv) {
         return false;
     };
     if (args[0] == "--version") std::cout << "cua-driver " << current << '\n';
-    else if (args[0] == "dump-docs" && config.contains("docs")) {
-        const auto& docs = config.at("docs");
+    else if (args[0] == "dump-docs") {
         if (args.size() != 3 || args[1] != "--type") return 64;
-        std::cout << (args[2] == "all" ? docs : docs.at(args[2]));
+        std::cout << config.at("docs");
     }
     else if (args[0] == "check-update") {
-        if (config.contains("check_reply")) { std::cout << config["check_reply"]; return 0; }
         if (config.contains("check_error")) { std::cerr << config["check_error"].get<std::string>(); return 7; }
         std::cout << json{{"current_version", current}, {"latest_version", config.value("latest", current)},
             {"selected_channel", config.value("channel", "stable")}, {"update_available", config.value("latest", current) != current}, {"error", nullptr}};
@@ -73,7 +64,7 @@ int main(int argc, char** argv) {
         std::cout << "Unknown tool: " << args[1] << "\nAvailable tools:\n  click\n";
         return 64;
     } else if (args[0] == "call") {
-        if (unknown(args[1])) { std::cerr << "Unknown tool: " << args[1]; return 64; }
+        if (unknown(args[1])) { std::cerr << "Unknown tool: " << args[1]; return config.value("unknown_exit", 64); }
         auto arguments = json::parse(input);
         // Scripted session lifetime: the named session has ended until start_session revives it.
         if (config.contains("ended_session") && arguments.value("session", std::string{}) == config["ended_session"].get<std::string>()) {
@@ -138,10 +129,8 @@ int main(int argc, char** argv) {
         }
         if (config.value("write_cli_screenshot", false)) {
             for (std::size_t i = 0; i + 1 < args.size(); ++i)
-                if (args[i] == "--screenshot-out-file") {
-                    std::ofstream image(kiseki::core::path_from_utf8(args[i + 1]), std::ios::binary);
-                    write_png(image);
-                }
+                if (args[i] == "--screenshot-out-file")
+                    std::ofstream(kiseki::core::path_from_utf8(args[i + 1]), std::ios::binary) << "new CLI screenshot";
         }
     } else std::cout << json{{"args", args}};
     std::cerr << config.value("stderr", "");

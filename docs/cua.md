@@ -1,103 +1,6 @@
 # Native CUA integration
 
-Kiseki integrates with the native Cua Driver for macOS, Linux and Windows. The reference is [cua-driver-rs-v0.76.4](https://github.com/trycua/cua/tree/cua-driver-rs-v0.76.4/libs/cua-driver/rust). The [installation guide](install.md) covers first-run setup. Native Kiseki commands and builds work without installing the Driver.
-
-## Find the tools available on this machine
-
-```sh
-kiseki background cua driver -- --version
-kiseki background cua catalog
-kiseki background cua tools --json
-kiseki background cua describe get_window_state --json
-```
-
-`catalog` reads `cua-driver dump-docs --type all`. It retains `cli.commands`, `mcp.version`, `mcp.tools` and the provider's schemas and annotations. `kiseki.reference_version` identifies the source contract used for testing. `kiseki.tool_routes` and `kiseki.cli_routes` map the installed names to commands under `kiseki background cua`. A platform, extension, permission or active session can further limit the available tools. Listing a tool does not establish permission to run it.
-
-The installed version follows the selected official update channel. A source tag can precede a downloadable release. `update` checks the channel, `update --apply` explicitly applies it and verifies the installed version, and `setup` prepares the next workflow. There is no forced downgrade or automatic switch to a preview channel. Older releases without `dump-docs` can still use `tools`, `describe`, `call` and `driver --`.
-
-### Tool shortcuts and sessions
-
-The table covers 70 distinct tool names across the reference contract, runtime and platform integrations. Some are optional. A request for a tool absent on the current machine returns the Driver's error.
-
-| Group | Commands |
-| --- | --- |
-| `app` | `list`, `launch`, `kill` |
-| `window` | `list`, `state`, `front`, `frame`, `debug`, `tree`, `menu`, `value` |
-| `desktop` | `state`, `size`, `display` |
-| `pointer` | `position`, `move`, `click`, `double-click`, `right-click`, `scroll`, `drag`, `down`, `up`, `mouse-drag`, `parallel-drag` |
-| `keyboard`, `clipboard` | `type`, `key`, `hotkey` and `read`, `write` respectively |
-| `browser` | `state`, `prepare`, `navigate`, `motion`, `click`, `type`, `dialog`, `upload`, `download`, `pointer`, `select` |
-| `session` | `start`, `get`, `list`, `end` |
-| `overlay` | `state`, `enable`, `motion`, `badge`, `theme` |
-| `trajectory` | `start`, `stop`, `state`, `replay`, `install-ffmpeg` |
-| `memory` | `status`, `query` |
-| `system` | `permissions`, `get`, `set`, `check-update`, `install-extension` |
-| Top level | `zoom`, `verify`, `batch`, `script`, `page`, `visual-regions`, `theme`, `guide`, `health` |
-
-```sh
-kiseki background cua app list
-kiseki background cua window state --session editor --file state.json
-kiseki background cua pointer scroll --session editor --file scroll.json
-kiseki background cua batch --session editor --file steps.json
-kiseki background cua tool get_window_state --file - < state.json
-kiseki background cua call get_window_state --file state.json
-```
-
-`--json` and `--file` are mutually exclusive. `--file -` reads one JSON object from stdin. `--output` saves the first image. `tool NAME` and session-aware shortcuts insert `KISEKI_CUA_SESSION` (default `kiseki`) only when the request omits a session. `call NAME` leaves the session unspecified by default. An explicit `--session` works with either command and conflicts with a JSON `session` field. Discovery and installer shortcuts such as `session list` and `guide` omit the automatic session. Use the returned session and snapshot consistently.
-
-### Native CLI and MCP
-
-```sh
-kiseki background cua mcp
-kiseki background cua mcp-config
-kiseki background cua channel -- status --json
-kiseki background cua driver -- channel status --json
-kiseki background cua driver -- --help
-```
-
-Configure an MCP client with executable `kiseki` and arguments `["background","cua","mcp"]`. The child inherits live stdin, stdout and stderr. The launcher waits for it, preserves its exit code and writes no status line on the protocol stream. Give native options after `--`. For native routing, pass socket settings directly as Driver options. Use `driver -- COMMAND ...` for any new subcommand.
-
-All 30 upstream help entries and `dump-docs` have native routes. Four names overlap with Kiseki convenience commands. `driver-status`, `driver-describe`, `driver-call` and `driver-update` invoke the native CLI directly. `status`, `describe`, `call` and `update` retain Kiseki's behavior. Native service management, installer, permission and extension commands have the same effects as running the Driver directly.
-
-### Verify a release
-
-```sh
-python3 test/integration/cua_bridge.py --upstream /path/to/cua
-python3 test/integration/cua_bridge.py --installed /path/to/kiseki
-```
-
-The first check compares the local upstream manifest, help list and capability vocabulary. The second reads the installed catalog and checks every route without issuing an input action. CTest also runs the offline process fixture when Python 3.9 or later is available. This tests transport and argument handling. Test actual delivery separately on each target platform.
-
-## Cua SDK CLI and optional programs
-
-Use `kiseki cua` for the broader [Cua workspace](https://github.com/trycua/cua/tree/65c84a97cd518173aab66e9f4b4189cd1a353f92/libs/cua). These programs can operate on local, virtual or remote resources. They use their own account, service, platform and permission settings. Kiseki does not bundle the programs, create resources, start a service or log in during discovery.
-
-```sh
-kiseki cua providers
-kiseki cua catalog
-kiseki cua sandbox -- --help
-kiseki cua spaces -- --help
-kiseki cua runtime -- --help
-kiseki cua bench -- --help
-kiseki cua bench-tasks -- --help
-kiseki cua cli -- --version
-```
-
-`providers` checks local executable paths without launching them. `found` means an executable was found. `catalog` delegates to `cua dump-docs --type all`. The 44 public command families of the reference SDK CLI have direct routes, including `sandbox`, `image`, `images`, `spaces`, `cloud`, `jobs`, `runtime`, `host`, `viewer`, `do`, `agent`, `trajectory`, `bench` and `mcp`. Use `kiseki cua --help` for the list. Pass flags after `--`. `kiseki cua cli -- ...` preserves additional native commands and global options.
-
-| Route under `kiseki cua` | Executable | Optional absolute path override |
-| --- | --- | --- |
-| `cli` and the SDK command families | `cua` | `KISEKI_CUA_CLI` |
-| `spaces-cli` | `cua-spaces-cli` or the app's bundled `cua` via override | `KISEKI_CUA_SPACES_CLI` |
-| `spaces-daemon` | `cua-spacesd` | `KISEKI_CUA_SPACESD` |
-| `lume` | `lume` | `KISEKI_CUA_LUME` |
-| `bench-tasks` | `cua-bench` | `KISEKI_CUA_BENCH` |
-| `s1-mcp` | `cua-s1-mcp` | `KISEKI_CUA_S1_MCP` |
-| `cuabot` | `cuabot` | `KISEKI_CUA_CUABOT` |
-
-Executables are discovered in absolute PATH entries. An invalid override fails without fallback. Use native `.exe` programs on Windows. Shell scripts requiring a command interpreter such as Windows `.cmd` shims are unsupported. Lume needs a compatible Mac and Cua-S1 needs an independently configured model environment.
-
-`kiseki cua mcp` launches the SDK's MCP service. `kiseki background cua mcp` launches Cua Driver. `kiseki cua s1-mcp` launches the optional model service. These are separate processes. All preserve the native argument list, streams and exit status. Launching an operation has the same effects and potential charges as running the native command. Library-only APIs, model weights, guest images and GUI apps remain part of their own distributions.
+Kiseki uses the native Cua Driver on macOS, Linux, and Windows. CUA remains a runtime provider: the C++ build and native Kiseki commands do not need a Driver installation. The [installation guide](install.md) covers installers and first-run setup. The reference interface is [Cua Driver 0.76.4](https://github.com/trycua/cua/tree/cua-driver-rs-v0.76.4/libs/cua-driver). The installed version depends on the selected release channel and any local pin.
 
 ## Begin a workflow
 
@@ -166,11 +69,11 @@ kiseki background cua hotkey --pid 123 --keys ctrl+end --element-token s0000002a
 
 A newer read of the same window stales the previous tokens (the answer lists `invalidated_snapshot_ids`); a screenshot-only read (`state --no-tree --output`, `screenshot`) keeps them valid. Re-observe after changes and use the new tokens; `state --since SNAPSHOT_ID` (or `latest`) returns only what changed and a new `snapshot_id`.
 
-An expired named session may yield a top-level `session_ended` refusal. Kiseki starts only the same named session and retries once on a clear pre-dispatch rejection. It will not replay a partial batch or a response with ambiguous execution status. Inspect the target before retrying a failed operation yourself.
+Kiseki restarts a named session and repeats the call once when the Driver rejects it before dispatch because that session ended. A failure inside a batch does not trigger a replay. Use `session get` to inspect a named session across CLI calls.
 
 ### State, screenshots and the coordinate frame
 
-Driver 0.76 supports persistent limits for element count, depth and tree-walk time. Omitted options inherit the installed defaults. Explicit read options override them. Elements can include `automation_id`. Use `element_token` for the actual action.
+Driver 0.49 bounds a read by default: 250 elements, a one-second tree walk, and the configured screenshot long-edge cap (`max_image_dimension`, for example 1366 or 1568). Kiseki adds no caps of its own and exposes the provider's controls:
 
 | `state` option | Provider field |
 | --- | --- |
@@ -183,22 +86,28 @@ Driver 0.76 supports persistent limits for element count, depth and tree-walk ti
 
 stdout is the provider's answer unchanged. Kiseki adds a note on stderr when the tree is truncated, and when the screenshot is reduced relative to the window: x/y actions use the pixels of the window's latest capture, and the effective ratio is `screenshot_width / window_bounds.width`. A reported `screenshot_scale` is the display's backing scale, not the image's ratio after the cap (observed: a 1000×700 pt window captured as 1366×956 px while `screenshot_scale` said 2.0). Use `--max-image-dimension 0` when precision needs native pixels. x/y actions need a pixel frame: make `state --output` or `screenshot` the latest read of that window before them. A structural read (`state` without `--output`) leaves no frame, and a window never captured or a restarted daemon has none; the action is then refused with `screenshot_context_missing` and nothing happens (verified on Windows 0.49.9).
 
-`background cua screenshot --window-id ID [--pid PID] --output FILE` reads only the image (`include_accessibility_tree: false`); `--pid` avoids an unfiltered `list_windows` lookup. The output name decides the encoding unless `--format` is given (a mismatch is rejected). JPEG uses `get_window_state`'s `screenshot_format: "jpeg"` and `--quality` as `screenshot_quality`; JPEG availability depends on the installed platform schema, where Kiseki reports that JPEG is unavailable and writes nothing. `state --output FILE.jpg` behaves the same way. A file named `.jpg` must hold JPEG bytes and one named `.png` must not; every requested output is validated before any earlier file is replaced.
+`background cua screenshot --window-id ID [--pid PID] --output FILE` reads only the image (`include_accessibility_tree: false`); `--pid` avoids an unfiltered `list_windows` lookup. The output name decides the encoding unless `--format` is given (a mismatch is rejected). JPEG uses `get_window_state`'s `screenshot_format: "jpeg"` and `--quality` as `screenshot_quality`; Driver 0.49.9 offers this on macOS, not on Windows or Linux, where Kiseki reports that JPEG is unavailable and writes nothing. `state --output FILE.jpg` behaves the same way. A file named `.jpg` must hold JPEG bytes and one named `.png` must not; every requested output is validated before any earlier file is replaced.
 
 ## Reach current and new provider features
 
 ```sh
+kiseki background cua catalog
 kiseki background cua tools
+kiseki background cua tools --json
 kiseki background cua describe click
+kiseki background cua describe click --json
 kiseki background cua call click --file request.json
+kiseki background cua call get_window_state --file - < state.json
 kiseki background cua driver -- channel status --json
 ```
 
-`tools` and `describe` use the installed native provider's tool registry and schemas. `call` accepts either `--json` or `--file`, preserves arbitrary tool fields, and returns the provider's structured stdout. `--output` saves the first returned image. It does not insert session fields into arbitrary raw calls: supply a named `session` when the tool accepts it. The bridge adds no timeout, response cap, tree limit or image cap. Except for the pre-dispatch session recovery above, the provider's own defaults apply unless the request sets them.
+`catalog` returns CLI documentation from the installed Driver. `tools --json` returns its version and tool definitions. `describe NAME --json` selects one definition, including the input schema and annotations. These queries use the Driver's `dump-docs` command. On older versions use plain `tools` and `describe NAME`.
 
-Arguments go through native process creation and stdin, avoiding shell interpretation of JSON, text, quotes, `%PATH%`, or metacharacters. stdout and stderr remain separate; failure output and native exit codes are retained (a process ended by a signal reports 128 + signal). Driver 0.37+ answers carry `hint` and `next_call` recovery fields; they stay in the output. Inspect the provider's effect/readback fields and a subsequent application observation before treating a submitted action as complete.
+`call` accepts `--json`, `--file PATH` or `--file -` (one JSON object on stdin). It preserves arbitrary provider fields. Supply `session` inside the JSON if needed. `--output` saves the first returned image. `call run_steps` passes through the Driver's own step count and final `observation`. The Driver can fold trailing reads into that observation.
 
-Convenience `state`, `click`, `text`, `key`, `hotkey`, `drag`, and `draw` accept `--provider-json` for additional native fields; conflicts with fields already set by the convenience command are rejected before dispatch. The action commands also take `--delivery-mode background|foreground` as an explicit choice; Kiseki never picks or changes it. `text` sends `--delay-ms` only when given (Driver 0.39+ types in batches by default). `press_key` names its modifier field `modifiers`; `click` and `drag` use `modifier` — Kiseki maps `--modifiers` accordingly. `launch` takes `--aumid` and `--path` for Windows `launch_app`; `--new-instance` is accepted on macOS, a no-op on Windows, and refused by the Linux 0.49.9 schema. When the provider refuses an unknown field, Kiseki points to `describe TOOL`.
+By default, `driver -- ...` and the named native commands capture the child's output. On failure Kiseki sends diagnostics and captured output to stderr and returns the native exit code. For an interactive command or a pipeline, use `driver --stdio -- ...` to connect all three streams directly. Arguments pass through native process creation without a shell. Inspect the provider's effect and the target window before retrying an action.
+
+Convenience `state`, `click`, `text`, `key`, `hotkey`, `drag`, and `draw` accept `--provider-json` for additional native fields; explicit target and action fields take precedence and conflicts fail before dispatch. Without `--button`, `click` accepts native `button` and `count` fields. For example, `--provider-json '{"count":3}'` requests a triple click on Drivers that support it. The action commands also take `--delivery-mode background|foreground` as an explicit choice; Kiseki never picks or changes it. `text` sends `--delay-ms` only when given (Driver 0.39+ types in batches by default). `press_key` names its modifier field `modifiers`; `click` and `drag` use `modifier` — Kiseki maps `--modifiers` accordingly. `launch` takes `--aumid` and `--path` for Windows `launch_app`; `--new-instance` is accepted on macOS, a no-op on Windows, and refused by the Linux 0.49.9 schema. When the provider refuses an unknown field, Kiseki points to `describe TOOL`.
 
 ```sh
 kiseki background cua state --pid 123 --window-id 456 --max-image-dimension 0 --timeout-ms 5000 --output native.png
@@ -218,7 +127,7 @@ In foreground mode the driver cannot always read the effect back (`effect: unver
 
 ### Drawing
 
-`draw` sends each segment as a distinct drag. Durations must be 0–10000 ms and steps 1–200. All segment durations are checked before dispatch. For `--stroke-gap-ms` up to 2000, `run_steps` carries up to 64 steps per batch. With larger gaps the drags are sent individually. A legacy Driver explicitly rejecting the first `run_steps` as unknown can fall back to individual calls. A zero exit with a missing or inconsistent acknowledgement is an error. Only the contiguous confirmed prefix counts as delivered. A preflight `failed_step` alone proves no delivery.
+Each `drag` or `draw` segment accepts 0–10,000 ms and 1–200 steps. Kiseki checks all segment durations before sending a path. `draw` sends each segment of the point path as its own drag (press, move, release); a polyline is a series of strokes, not one held stroke. With Driver 0.48+ `run_steps`, up to 64 segments go in one call and `--stroke-gap-ms` (≤ 2000 ms) is the pause between them, so the timing between segments is the requested gap rather than a process start per segment. Points and per-segment parameters are sent exactly; when the point file gives `time_ms` for every point, each segment lasts the time between its two points (`--duration-ms` then conflicts). Without `run_steps`, or with a gap above 2000 ms, Kiseki sends one `drag` call per segment. A refusal or incomplete acknowledgement stops the path. Check the window before retrying. Linux 0.49.9 also offers `mouse_button_down`, `mouse_drag` and `mouse_button_up` (X11 background delivery) for a held stroke through `call`; Windows 0.49.9 does not list them.
 
 ### Agent-cursor feedback
 
@@ -257,7 +166,7 @@ The forwarded families (`recording`, `extension`, `cursor-theme`, `cursor`, `man
 
 ### Browser semantic snapshots
 
-The `browser` family exposes `state`, `prepare`, `navigate`, `motion`, `click`, `type`, `dialog`, `upload`, `download`, `pointer`, and `select`. Each accepts the provider's full `--json` or `--file` request and optional `--output` image destination. These commands use `KISEKI_CUA_SESSION` when the request omits `session`; an explicit session is preserved.
+The `browser` family exposes `state`, `prepare`, `navigate`, `click`, `type`, `dialog`, `upload`, `download`, `pointer`, and `select`. Each accepts the provider's full `--json` or `--file` request and optional `--output` image destination. These commands use `KISEKI_CUA_SESSION` when the request omits `session`; an explicit session is preserved.
 
 ```sh
 kiseki background cua browser state --json '{"pid":123,"window_id":456}'
@@ -277,9 +186,13 @@ kiseki background cua recording -- stop
 
 `visual-regions` passes the capture-bound `parse_visual_regions` request with the same named session as capture. The optional perception extension is a separately installed preview; this bridge neither installs it implicitly nor replaces its `not_installed` or capture-validity result. Driver trajectories record agent operations and are distinct from Kiseki's human demonstration `teach record` bundles.
 
-## Platform availability
+## Driver availability and platform notes
 
-Browser tools, agent displays, history, capture formats and permission modes depend on the installed Driver, desktop and platform. Inspect `catalog` and the current tool schema before relying on optional features. Kiseki preserves provider refusals and never silently changes a background action into foreground input. Driver operations are separate from Kiseki's native Windows input backend.
+Check `background cua tools` on the target system. The set of available tools varies with the installed Driver, platform, permissions and extensions. Use `background cua driver -- --version` to check the executable.
+
+- **Permission modes & delivery control:** Upstream supports `standard`, `bounded`, and `unrestricted` permission modes plus explicit `delivery_mode` (`background` vs `foreground`) on actions. Kiseki preserves the user's configured policy and never silently downgrades a background refusal into foreground input.
+- Browser actions and visual-region tools require the targets and evidence described by the installed schema. Preserve capture and session IDs across calls.
+- **Windows backend specifics:** Upstream `cua-driver` on Windows does not ship a kernel HID driver. Its background path uses UI Automation, `PostMessage`, and `PrintWindow` (returning an explicit `background_unavailable` refusal for targets that reject background messages), while foreground input uses `SendInput` and an optional `cua-driver-uia.exe` helper (`uiAccess="true"`, which on Windows requires code signing and a protected install directory to elevate). Upstream also tracks an Indirect Display Driver (IDD) virtual monitor proposal (`agent_display`, RFC `#9184`) for isolated Windows agent displays; Kiseki keeps native `IbInputSimulator.dll` and `background cua` cleanly separated so users can choose the right backend per task.
 
 ## Updating and service ownership
 
