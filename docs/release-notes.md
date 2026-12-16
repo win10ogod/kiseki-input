@@ -12,6 +12,6 @@ The embedded configuration WebUI (`kiseki config-ui`) binds to loopback only by 
 
 The `background cua` CLI was checked with Cua Driver 0.73.7, the current stable release, on Windows, macOS and Linux. It can query the installed CLI (`catalog`) and tool schemas (`tools --json`, `describe NAME --json`), read tool JSON from stdin (`--file -`) and opt in to direct streams (`driver --stdio -- ...`). When `draw` fails it reports how many segments were sent, and a batch that the Driver refused as a whole counts as none.
 
-`teach record` needs an output directory without an earlier recording, `teach annotate` rejects frame and event indexes that are not in the recording, and `background desktop` commands accept the `--state-dir` given to `start`. See the [CUA guide](cua.md).
+`teach record` needs an output directory without an earlier recording, `teach annotate` rejects frame and event indexes that are not in the recording, and `background desktop` commands accept the `--state-dir` given to `start`. See the [CUA guide](https://github.com/win10ogod/kiseki-input/blob/master/docs/cua.md).
 
 Read the [installation guide](https://github.com/win10ogod/kiseki-input/blob/master/docs/install.md) or open `share/kiseki/install.html` in your installation for step-by-step instructions, agent skill locations, and troubleshooting.
