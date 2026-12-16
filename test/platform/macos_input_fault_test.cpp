@@ -1,6 +1,7 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <iostream>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace {
@@ -12,6 +13,7 @@ struct SentEvent {
     int click_count;
 };
 std::vector<SentEvent> sent;
+std::vector<std::u16string> text_payloads;
 std::uint32_t posted = 0, delivered = 0;
 std::set<CGKeyCode> stale_keys, physical_keys;
 std::set<CGMouseButton> stale_buttons;
@@ -31,6 +33,10 @@ CGEventRef fake_snapshot(CGEventSourceRef source) {
 CGEventRef fake_create_key(CGEventSourceRef source, CGKeyCode key, bool down) {
     if (++creation_attempts == fail_creation_at) return nullptr;
     return CGEventCreateKeyboardEvent(source, key, down);
+}
+void record_text(CGEventRef event, UniCharCount length, const UniChar* text) {
+    text_payloads.emplace_back(text, text + length);
+    CGEventKeyboardSetUnicodeString(event, length, text);
 }
 void fake_post(CGEventTapLocation, CGEventRef event) {
     const auto type = CGEventGetType(event);
@@ -60,9 +66,11 @@ void deliver() {
 #define CGEventSourceButtonState fake_button_state
 #define CGEventCreate fake_snapshot
 #define CGEventCreateKeyboardEvent fake_create_key
+#define CGEventKeyboardSetUnicodeString record_text
 #define CGEventPost fake_post
 #include "../../src/platform/input/input.cpp"
 #undef CGEventPost
+#undef CGEventKeyboardSetUnicodeString
 #undef CGEventCreateKeyboardEvent
 #undef CGEventCreate
 #undef CGEventSourceButtonState
@@ -78,6 +86,33 @@ int main() {
         if (!condition) { ++failures; std::cerr << message << '\n'; }
     };
     const auto finish_phase = [&] { deliver(); synchronize_input(); sent.clear(); };
+    const std::string text = std::string(19, 'a') + "\xf0\x9f\x98\x80" + std::string(42, 'b') +
+                             "\xf0\x9f\x98\x80" + std::string("\0z", 2);
+    require(type_text(text).ok, "UTF-8 text must be accepted");
+    std::u16string typed;
+    require(text_payloads.size() == sent.size() && sent.size() % 2 == 0, "expected Unicode down/up pairs");
+    for (std::size_t i = 0; i + 1 < text_payloads.size(); i += 2) {
+        const auto& chunk = text_payloads[i];
+        require(chunk == text_payloads[i + 1], "text payload must match on key up");
+        require(!chunk.empty() && chunk.size() <= 20, "Quartz text payload exceeds 20 UTF-16 units");
+        require(chunk.empty() || !CFStringIsSurrogateHighCharacter(chunk.back()), "split surrogate pair");
+        typed += chunk;
+    }
+    require(typed == std::u16string(19, u'a') + u"\U0001f600" + std::u16string(42, u'b') +
+                     u"\U0001f600" + std::u16string(u"\0z", 2), "Unicode input must retain all code units");
+    finish_phase();
+
+    MouseOptions wheel{.x = 40, .y = 60, .absolute = true, .backend = "system", .click = "none",
+                       .hwheel = std::numeric_limits<int>::min()};
+    require(!mouse_action(wheel).ok && sent.empty(), "unrepresentable horizontal wheel must fail before movement");
+
+    require(key_combo("meta+option+ctrl+shift+return", "system").ok, "modified Return must succeed");
+    const auto modifiers = kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl |
+                           kCGEventFlagMaskShift;
+    require(sent.size() == 10 && sent[4].key == 36 && (sent[4].flags & modifiers) == modifiers &&
+                (sent[5].flags & modifiers) == modifiers, "Return must carry every requested modifier");
+    finish_phase();
+
     for (int i = 0; i < 100; ++i)
         require(tap_key("a", "system").ok, "rapid tap must succeed");
     require(sent.size() == 200, "stale system state must not suppress a requested tap");

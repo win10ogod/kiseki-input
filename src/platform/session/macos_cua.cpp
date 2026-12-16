@@ -324,17 +324,22 @@ bool refused_result(const nlohmann::json& value) {
     return false;
 }
 
+bool missing_daemon_diagnostic(const std::string& text) {
+    return text.starts_with("Cua Driver daemon is not running") ||
+           text.find("\nCua Driver daemon is not running") != std::string::npos;
+}
+
 // Next steps appended to failures whose provider advice does not fit a Kiseki workflow.
 std::string failure_hint(const std::string& text, const std::string& tool) {
-    if (mentions(text, "daemon is not running")) {
+    if (missing_daemon_diagnostic(text)) {
         // The Driver's own advice names its bare `serve` command.
         return detail::environment_text("KISEKI_CUA_SOCKET").empty()
             ? "\nKiseki: run `kiseki background cua setup` to start the installed Driver's daemon in this desktop session."
             : "\nKiseki: KISEKI_CUA_SOCKET names a custom endpoint; its owner starts that daemon.";
     }
     if (mentions(text, "screenshot_context_missing")) {
-        return "\nKiseki: x/y are pixels of this window's latest capture; make `background cua state --output FILE` or "
-               "`background cua screenshot` the latest read of this window (a state read without --output, or a restarted daemon, leaves none).";
+        return "\nKiseki: x/y are pixels of this window's latest capture. Refresh it with `background cua state --output FILE` or "
+               "`background cua screenshot` in the same session.";
     }
     if (mentions(text, "unknown argument")) {
         return "\nKiseki: the installed Driver's " + tool + " does not take a field this request sent; `background cua describe " + tool +
@@ -461,7 +466,10 @@ OperationResult jpeg_unavailable_or(OperationResult result) {
 }
 
 bool daemon_missing(const OperationResult& result) {
-    return !result.ok && mentions(result.error, "daemon is not running");
+    // Only the driver's pre-dispatch diagnostic makes it safe to repeat launch_app.
+    // A tool response may itself mention a daemon, and custom sockets are externally managed.
+    return !result.ok && result.message.empty() && detail::environment_text("KISEKI_CUA_SOCKET").empty() &&
+           missing_daemon_diagnostic(result.error);
 }
 
 // Workflow boundary for windows/launch: install if missing and update when the check is due, then call. The daemon is not

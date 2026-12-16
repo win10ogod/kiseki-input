@@ -596,11 +596,20 @@ struct AxWalkContext {
     int max_elements = 256;
     int next_id = 1;
     bool truncated = false;
+    bool depth_truncated = false;
     std::vector<UiElement> elements;
 };
 
 void walk_ax_children(AxWalkContext& context, AXUIElementRef parent, const std::string& parent_id, int depth) {
-    if (context.truncated || depth > context.max_depth) {
+    if (context.truncated) {
+        return;
+    }
+    if (depth > context.max_depth) {
+        // A depth cutoff can hide descendants while siblings are still in budget.
+        CFIndex count = 0;
+        if (!context.depth_truncated &&
+            AXUIElementGetAttributeValueCount(parent, kAXChildrenAttribute, &count) == kAXErrorSuccess && count > 0)
+            context.depth_truncated = true;
         return;
     }
 
@@ -644,6 +653,7 @@ CFPtr<AXUIElementRef> matching_ax_window(AXUIElementRef app, const kiseki::platf
 
     AXUIElementRef best = nullptr;
     double best_score = 1.0e12;
+    bool best_title_exact = false;
     const std::string target_title = lower_copy(target.title);
     const CFIndex count = CFArrayGetCount(windows.get());
     for (CFIndex index = 0; index < count; ++index) {
@@ -659,9 +669,13 @@ CFPtr<AXUIElementRef> matching_ax_window(AXUIElementRef app, const kiseki::platf
         if (!target_title.empty() && !title.empty() && (title.find(target_title) != std::string::npos || target_title.find(title) != std::string::npos)) {
             score -= 1000.0;
         }
-        if (score < best_score) {
+        // Core Graphics reports "owner - title". Stacked windows can have identical
+        // bounds and overlapping titles, e.g. "Draft" and "Draft 2".
+        const bool exact = !title.empty() && (target_title == title || target_title.ends_with(" - " + title));
+        if (score < best_score || (score == best_score && exact && !best_title_exact)) {
             best = window;
             best_score = score;
+            best_title_exact = exact;
         }
     }
 
@@ -718,7 +732,7 @@ UiObservationResult observe_macos_ax(const UiObservationOptions& options) {
         .coordinate_space = "screen",
         .target = resolved.window,
         .elements = std::move(context.elements),
-        .truncated = context.truncated,
+        .truncated = context.truncated || context.depth_truncated,
         .fallback_reason = std::move(fallback_reason),
     };
 }

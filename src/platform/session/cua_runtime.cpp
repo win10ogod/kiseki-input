@@ -440,7 +440,7 @@ AppliedUpdate apply_update(const std::filesystem::path& binary, const std::strin
         if (version.code != 0) return false;
         applied.version = version.output;
         const auto installed = version_number(version.output);
-        return target.empty() ? installed != version_number(before) : installed == target;
+        return !installed.empty() && (target.empty() ? installed != version_number(before) : installed == target);
     };
     bool done = reached();
 #ifndef _WIN32
@@ -454,7 +454,10 @@ AppliedUpdate apply_update(const std::filesystem::path& binary, const std::strin
         }
     }
 #endif
-    applied.ok = done || (applied.updater.code == 0 && !applied.version.empty());
+    applied.ok = done;
+    if (!done && applied.updater.code == 0) {
+        applied.updater.error += "\nThe selected cua-driver did not reach the requested version. Check PATH or set KISEKI_CUA_DRIVER.";
+    }
     return applied;
 }
 
@@ -601,7 +604,8 @@ OperationResult cua_setup(bool update, int startup_wait_ms, bool ensure_daemon) 
         const auto saved = read_state(daemon_record);
         const auto session = session_environment();
         const bool session_moved = saved.contains("session_environment") && saved["session_environment"] != session;
-        if (!ensure_daemon && !replaced && !session_moved) {
+        const bool version_moved = !saved.empty() && version_number(string_field(saved, "version")) != version_number(report.value("version", ""));
+        if (!ensure_daemon && !replaced && !session_moved && !version_moved) {
             report["daemon"] = "not checked; started when a call finds no daemon";
             report["ok"] = true;
             return {.ok = true, .code = 0, .message = report.dump(2), .error = ""};
@@ -618,7 +622,7 @@ OperationResult cua_setup(bool update, int startup_wait_ms, bool ensure_daemon) 
             std::error_code ignored;
             std::filesystem::remove(daemon_record, ignored);
         }
-        const bool version_changed = owned && version_number(string_field(saved, "version")) != version_number(report.value("version", ""));
+        const bool version_changed = owned && version_moved;
         const bool changed = version_changed || (owned && session_moved);
         if (changed) report["restart_reason"] = version_changed ? "installed version changed" : "desktop session changed";
 #if defined(__linux__)

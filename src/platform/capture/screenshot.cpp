@@ -578,6 +578,13 @@ CaptureResult capture_window_bmp(const kiseki::platform::target::TargetQuery& ta
     if (const auto error = image_output_path_error(output_path); !error.empty()) {
         return fail_capture(output_path, error);
     }
+#ifdef __APPLE__
+    // WindowServer redacts other applications' titles until Screen Recording is granted.
+    if (kiseki::platform::target::has_target_selector(target) &&
+        !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess()) {
+        return fail_capture(output_path, "macOS Screen Recording permission is required for window screenshots; approve the prompt in System Settings and rerun");
+    }
+#endif
     const auto resolved = kiseki::platform::target::resolve_window(target);
     if (!resolved.ok) {
         return fail_capture(output_path, resolved.error);
@@ -590,10 +597,6 @@ CaptureResult capture_window_bmp(const kiseki::platform::target::TargetQuery& ta
     }
     return capture_hwnd_image(*hwnd, resolved.window.id, output_path);
 #elif defined(__APPLE__)
-    if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess()) {
-        return fail_capture(output_path, "macOS Screen Recording permission is required for window screenshots; approve the prompt in System Settings and rerun");
-    }
-
     const auto window_id = cg_window_id_from_string(resolved.window.id);
     if (!window_id) {
         return fail_capture(output_path, "resolved target window id is invalid");

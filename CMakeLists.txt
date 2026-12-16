@@ -348,6 +348,10 @@ if(WIN32 AND BUILD_TESTING AND KISEKI_BUILD_TESTING)
 endif()
 
 if(APPLE AND BUILD_TESTING AND KISEKI_BUILD_TESTING)
+    add_executable(kiseki_macos_observation_test tests/macos_observation_test.cpp)
+    target_link_libraries(kiseki_macos_observation_test PRIVATE kiseki_platform Catch2::Catch2WithMain)
+    catch_discover_tests(kiseki_macos_observation_test)
+
     add_executable(kiseki_macos_input_fault_test
         test/platform/macos_input_fault_test.cpp
         src/platform/input/driver_model.cpp

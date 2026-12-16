@@ -264,6 +264,32 @@ TEST_CASE("CUA judges an update by the installed version when the installer stop
     REQUIRE(failed_report["warnings"][0].get<std::string>().find("installed version: cua-driver 0.25.0") != std::string::npos);
 }
 
+TEST_CASE("CUA never caches a successful updater exit when PATH still selects the old binary") {
+    Fixture fixture;
+    fixture.config({{"current", "0.49.9"}, {"latest", "0.73.7"}, {"installed", "0.49.9"}, {"stop_on_update", false}});
+    const auto setup = cua_setup();
+    REQUIRE(setup.ok);
+    const auto report = json::parse(setup.message);
+    REQUIRE(report["updated"] == false);
+    REQUIRE(report["update"]["status"] == "apply_failed");
+    REQUIRE_FALSE(report["warnings"].empty());
+    REQUIRE_FALSE(cua_update(true).ok);
+    REQUIRE_FALSE(std::filesystem::exists(fixture.directory / "state" / "update-state.json"));
+}
+
+TEST_CASE("CUA window discovery checks a previously launched daemon after an external binary update") {
+    Fixture fixture;
+    fixture.env("KISEKI_CUA_AUTO_UPDATE", "0");
+    fixture.config({{"current", "0.73.7"}});
+    std::filesystem::create_directories(fixture.directory / "state");
+    std::ofstream(fixture.directory / "state" / "daemon.json")
+        << json{{"binary", detail::path_text(fixture.binary)}, {"version", "cua-driver 0.49.9"}, {"pid", 9001}};
+    REQUIRE(macos_cua_list_windows({}).ok);
+    REQUIRE(fixture.count("stop") == 1);
+    REQUIRE(fixture.count("serve") == 1);
+    REQUIRE(fixture.requests("list_windows").size() == 1);
+}
+
 TEST_CASE("CUA automatic update failure is visible and does not suppress installed runtime") {
     Fixture fixture;
     fixture.config({{"check_error", "network unavailable"}});
@@ -738,6 +764,21 @@ TEST_CASE("CUA window discovery probes the daemon only when a call finds none") 
     REQUIRE(stopped.count("serve") == 1);
     REQUIRE(stopped.requests("list_windows").size() == 2);
     REQUIRE(listed.error.find("CUA daemon started") != std::string::npos);
+}
+
+TEST_CASE("CUA workflow recovery never repeats a launch on a tool error or a custom endpoint") {
+    Fixture fixture;
+    fixture.env("KISEKI_CUA_AUTO_UPDATE", "0");
+    SECTION("provider response quotes the daemon diagnostic") {
+        fixture.config({{"stdout", R"({"status":"refused","message":"Cua Driver daemon is not running on socket."})"}});
+    }
+    SECTION("the custom socket belongs to its owner") {
+        fixture.env("KISEKI_CUA_SOCKET", "custom-endpoint");
+        fixture.config({{"daemon_down", "custom-endpoint"}});
+    }
+    REQUIRE_FALSE(macos_cua_launch(MacCuaLaunchOptions{.name = "Example"}).ok);
+    REQUIRE(fixture.requests("launch_app").size() == 1);
+    REQUIRE(fixture.count("serve") == 0);
 }
 
 TEST_CASE("CUA feedback presets apply motion on current Drivers and say what themes replaced") {
