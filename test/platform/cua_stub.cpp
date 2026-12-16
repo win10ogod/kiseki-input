@@ -6,6 +6,19 @@
 #include <cstdlib>
 #include <nlohmann/json.hpp>
 
+static void write_png(std::ostream& out) {
+    // A complete one-pixel PNG (including IDAT and IEND).
+    const unsigned char bytes[] = {
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
+        73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+        8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0,
+        11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0,
+        1, 5, 1, 1, 39, 24, 227, 102, 0, 0, 0, 0,
+        73, 69, 78, 68, 174, 66, 96, 130,
+    };
+    out.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+}
+
 // A process boundary fixture. It never installs software or sends desktop input.
 int main(int argc, char** argv) {
     using nlohmann::json;
@@ -13,12 +26,19 @@ int main(int argc, char** argv) {
     json config;
     std::ifstream(directory / "config.json") >> config;
     std::vector<std::string> args(argv + 1, argv + argc);
+    if (!args.empty() && args[0] == "mcp") {
+        // A request must be answered before the client closes stdin.
+        for (std::string line; std::getline(std::cin, line);)
+            std::cout << line << std::endl;
+        return config.value("exit_code", 0);
+    }
     std::string input{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
     json environment = json::object();
     for (const auto* name : {"CUA_DRIVER_NO_CONNECT", "CUA_DRIVER_NO_TEST", "CUA_DRIVER_NO_MODIFY_PATH", "CUA_DRIVER_RS_NO_MODIFY_PATH"})
         if (const auto* value = std::getenv(name)) environment[name] = value;
     std::ofstream(directory / "calls.jsonl", std::ios::app) << json{{"args", args}, {"stdin", input}, {"env", environment}}.dump() << '\n';
     if (args.empty()) return 2;
+    if (config.value("argv_only", false)) return 0;
     auto current = config.value("current", "0.24.0");
     if (std::ifstream version(directory / "version"); version) std::getline(version, current);
     const auto unknown = [&](const std::string& tool) {
@@ -27,7 +47,13 @@ int main(int argc, char** argv) {
         return false;
     };
     if (args[0] == "--version") std::cout << "cua-driver " << current << '\n';
+    else if (args[0] == "dump-docs" && config.contains("docs")) {
+        const auto& docs = config.at("docs");
+        if (args.size() != 3 || args[1] != "--type") return 64;
+        std::cout << (args[2] == "all" ? docs : docs.at(args[2]));
+    }
     else if (args[0] == "check-update") {
+        if (config.contains("check_reply")) { std::cout << config["check_reply"]; return 0; }
         if (config.contains("check_error")) { std::cerr << config["check_error"].get<std::string>(); return 7; }
         std::cout << json{{"current_version", current}, {"latest_version", config.value("latest", current)},
             {"selected_channel", config.value("channel", "stable")}, {"update_available", config.value("latest", current) != current}, {"error", nullptr}};
@@ -58,7 +84,12 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (!std::filesystem::exists(directory / "revived")) {
-                if (config.value("ended_text_049", false))
+                if (config.value("structured_ended", false)) {
+                    const auto label = arguments.at("session").get<std::string>();
+                    std::cout << json{{"status", "refused"}, {"refusal", {
+                        {"code", "session_ended"}, {"message", "session '" + label + "' has ended; call start_session with session '" +
+                            label + "' to start it again, or use a new session label"}}}};
+                } else if (config.value("ended_text_049", false))
                     std::cerr << "session has ended; tool call '" << args[1] << "' was rejected. Call start_session with session '"
                               << arguments["session"].get<std::string>() << "' to start it again, or use a new session label.";
                 else
@@ -101,13 +132,16 @@ int main(int argc, char** argv) {
         else std::cout << arguments;
         if (config.value("write_screenshot", false) && arguments.contains("screenshot_out_file")) {
             std::ofstream image(kiseki::core::path_from_utf8(arguments["screenshot_out_file"].get<std::string>()), std::ios::binary);
-            if (config.value("screenshot_bytes", std::string{}) == "jpeg") image << "\xFF\xD8\xFF\xE0 jpeg screenshot";
-            else image << "new screenshot";
+            if (config.value("screenshot_bytes", std::string{}) == "jpeg") image << "\xFF\xD8\xFF\xE0 jpeg screenshot\xFF\xD9";
+            else if (config.contains("invalid_bytes")) image << config["invalid_bytes"].get<std::string>();
+            else write_png(image);
         }
         if (config.value("write_cli_screenshot", false)) {
             for (std::size_t i = 0; i + 1 < args.size(); ++i)
-                if (args[i] == "--screenshot-out-file")
-                    std::ofstream(kiseki::core::path_from_utf8(args[i + 1]), std::ios::binary) << "new CLI screenshot";
+                if (args[i] == "--screenshot-out-file") {
+                    std::ofstream image(kiseki::core::path_from_utf8(args[i + 1]), std::ios::binary);
+                    write_png(image);
+                }
         }
     } else std::cout << json{{"args", args}};
     std::cerr << config.value("stderr", "");

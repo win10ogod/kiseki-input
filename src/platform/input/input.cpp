@@ -1606,6 +1606,8 @@ public:
     // without disturbing the desktop. A fresh self-test runs lazily in require_ready().
     void configure(const driver::Settings &settings) {
         if (configured_ && settings_.same_target(settings)) {
+            if (settings.reverify && !settings_.reverify && !managed_input_held())
+                verify_attempted_ = false;
             settings_ = settings; // refresh cache path / reverify without re-opening the device
             return;
         }
@@ -1703,7 +1705,7 @@ public:
             return fail(settings_.error);
         if (!sim_.loaded())
             return fail(sim_.load_error());
-        if (verify_attempted_ && !settings_.reverify)
+        if (verify_attempted_)
             return verified_result();
 
         if (settings_.type == driver::Type::any) {
@@ -1756,12 +1758,13 @@ private:
     driver::Delivery verify(driver::Type type) {
         const auto result = DriverVerifier::run([this](const INPUT &input) { sim_.send(&input, 1); });
         detail_ = result.detail;
-        if (result.delivery != driver::Delivery::deferred)
+        // The persistent key does not distinguish DLL arguments or process IDs.
+        if (settings_.argument.empty() && result.delivery != driver::Delivery::deferred)
             write_driver_cache(settings_.cache_path, driver_cache_key(type), result.delivery);
         return result.delivery;
     }
     std::optional<driver::Delivery> cached_delivery(driver::Type type) const {
-        if (settings_.reverify)
+        if (settings_.reverify || !settings_.argument.empty())
             return std::nullopt;
         return read_driver_cache(settings_.cache_path, driver_cache_key(type));
     }
@@ -2375,6 +2378,15 @@ bool background_window_input_available() {
 #endif
 }
 
+bool held_buttons_supported(const std::string &buttons) {
+    auto text = buttons;
+    std::replace(text.begin(), text.end(), ',', '+');
+    for (const auto &button : split_keys(text))
+        if (button != "left" && button != "right" && button != "middle" && button != "x1" && button != "x2")
+            return false;
+    return true;
+}
+
 bool key_supported(const std::string &key) {
 #ifdef _WIN32
     return virtual_key_for_name(key) != 0;
@@ -2383,7 +2395,28 @@ bool key_supported(const std::string &key) {
 #elif defined(KISEKI_HAS_X11)
     return keysym_for_name(key) != NoSymbol;
 #else
-    return false;
+    // A headless build can still validate portable macros. The actual
+    // input operation must pass backend readiness separately.
+    const auto name = lower_copy(key);
+    if (name.size() == 1) return std::isalnum(static_cast<unsigned char>(name[0])) != 0;
+    if (name.size() == 7 && name.starts_with("numpad"))
+        return std::isdigit(static_cast<unsigned char>(name[6])) != 0;
+    if ((name.size() == 2 || name.size() == 3) && name[0] == 'f' &&
+        std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        const auto n = std::atoi(name.c_str() + 1);
+        return n >= 1 && n <= 35;
+    }
+    static const std::set<std::string> names{
+        "enter", "return", "esc", "escape", "space", "tab", "backspace", "shift",
+        "ctrl", "control", "alt", "win", "super", "meta", "left", "right",
+        "up", "down", "lshift", "rshift", "lctrl", "rctrl", "lalt", "ralt",
+        "option", "altgr", "rwin", "rmeta", "delete", "del", "forward-delete", "home",
+        "end", "pageup", "pagedown", "pgup", "pgdn", "insert", "capslock", "numlock",
+        "scrolllock", "pause", "printscreen", "menu", "minus", "equal", "leftbracket", "rightbracket",
+        "semicolon", "quote", "backslash", "comma", "period", "slash", "grave", "numpad-enter",
+        "numpad-add", "numpad-subtract", "numpad-multiply", "numpad-divide", "numpad-decimal",
+    };
+    return names.contains(name);
 #endif
 }
 OperationResult key_action(const std::string &key, bool down, const std::string &requested, bool cleanup_only) {
@@ -2733,9 +2766,8 @@ OperationResult background_mouse_action(const BackgroundMouseOptions& options) {
     std::string explicit_buttons = options.held_buttons;
     std::replace(explicit_buttons.begin(), explicit_buttons.end(), ',', '+');
     const auto explicit_list = split_keys(explicit_buttons);
-    for (const auto &b : explicit_list)
-        if (b != "left" && b != "right" && b != "middle" && b != "x1" && b != "x2")
-            return fail("unsupported held button: " + b);
+    if (!held_buttons_supported(explicit_buttons))
+        return fail("unsupported held button: " + options.held_buttons);
 #ifdef _WIN32
     return with_resolved_hwnd(target, [&](HWND hwnd) {
         DWORD process_id = 0;

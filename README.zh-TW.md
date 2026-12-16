@@ -191,11 +191,14 @@ python3 -m unittest discover -s test/skills -v
 kiseki background cua setup
 kiseki background cua status
 kiseki background cua windows
-kiseki background cua tools
+kiseki background cua catalog
+kiseki background cua describe get_window_state --json
 kiseki background cua call get_window_state --file request.json
 ```
 
-透過 `tools`、`describe`、`call` 與 `driver -- ...`，Kiseki 無須等待新封裝即可直接調用現代 `cua-driver`（`v0.73+`）工具與能力（例如 `delivery_mode`、`get_user_input_events`、`standard`/`bounded`/`unrestricted` 權限模式、游標主題、無外掛瀏覽器自動化與 `cua-driver mcp`）。詳細設定與停用自動更新選項請見 [docs/cua.md](docs/cua.md)。
+Kiseki 依 **Cua Driver 0.76.4** 的原始碼介面整合。`catalog` 列出已安裝版本的命令、工具、參數格式和對應指令。`tool 名稱 --file -` 從標準輸入讀取 JSON，`mcp` 支援雙向串流。實際可用功能取決於平台、授權及擴充套件。詳見 [操作及更新說明](docs/cua.md)。
+
+`kiseki cua providers` 可在不啟動程式的情況下檢查本機有哪些上游工具。`kiseki cua catalog` 讀取通用 Cua CLI 的命令和 MCP 目錄。用 `kiseki cua sandbox -- --help` 或 `kiseki cua spaces -- --help` 查看沙箱與 Spaces 指令。Lume、Bench、Cuabot、Cua-S1 等需另外安裝與設定。
 
 ---
 

@@ -346,7 +346,7 @@ TEST_CASE("CUA screenshot rejects stale files and atomically replaces a new capt
     INFO(result.error);
     REQUIRE(result.ok);
     { std::ifstream stream(path); std::getline(stream, contents); }
-    REQUIRE(contents == "new screenshot");
+    REQUIRE(contents.starts_with("\x89PNG"));
     REQUIRE(std::filesystem::equivalent(kiseki::core::path_from_utf8(json::parse(result.message)["screenshot_out_file"].get<std::string>()), path));
 }
 
@@ -376,7 +376,7 @@ TEST_CASE("CUA validates JSON and CLI screenshot outputs before replacing either
     fixture.config({{"write_screenshot", true}, {"write_cli_screenshot", true}});
     REQUIRE(cua_call("get_window_state", arguments, cli_path).ok);
     { std::ifstream stream(cli_path); std::getline(stream, content); }
-    REQUIRE(content == "new CLI screenshot");
+    REQUIRE(content.starts_with("\x89PNG"));
     REQUIRE(cua_call("get_window_state", arguments, json_path).ok);
 }
 
@@ -822,4 +822,103 @@ TEST_CASE("CUA child processes receive environment overrides without changing Ki
     REQUIRE(result.code == 0);
     REQUIRE(fixture.calls().back()["env"]["CUA_DRIVER_NO_TEST"] == "1");
     REQUIRE(detail::environment_text("CUA_DRIVER_NO_TEST").empty());
+}
+
+TEST_CASE("Driver 0.76.4 named pre-dispatch refusal revives once, partial batches never replay") {
+    Fixture fixture;
+    fixture.config({{"structured_ended", true}, {"ended_session", "precision session"}});
+    REQUIRE(cua_session_call("list_windows", json::object()).ok);
+    REQUIRE(fixture.requests("start_session").size() == 1);
+    REQUIRE(fixture.requests("list_windows").size() == 2);
+
+    const json reply{
+        {"ok", false}, {"executed", 2}, {"failed_step", 1}, {"total", 2},
+        {"steps", json::array({{{"index", 0}, {"ok", true}},
+            {{"index", 1}, {"ok", false}, {"code", "session_ended"}, {"message", "session 'precision session' has ended"}}})}};
+    fixture.config({{"tool_stdout", {{"run_steps", reply.dump()}}}, {"tool_exit", {{"run_steps", 1}}}});
+    MacCuaDrawOptions draw;
+    draw.pid = 42;
+    draw.window_id = 17;
+    draw.points = {{10, 10}, {20, 20}, {30, 30}};
+    const auto result = macos_cua_draw(draw);
+    REQUIRE_FALSE(result.ok);
+    REQUIRE(result.error.find("confirmed successful segments: 1") != std::string::npos);
+    REQUIRE(fixture.requests("start_session").size() == 1);
+    REQUIRE(fixture.requests("run_steps").size() == 1);
+    REQUIRE(fixture.requests("drag").empty());
+}
+
+TEST_CASE("CUA rejects conflicts and out-of-range timings before dispatch") {
+    Fixture fixture;
+    MacCuaClickOptions click;
+    click.pid = 42;
+    click.has_xy = true;
+    for (const auto* conflict : {R"({"button":"right"})", R"({"count":2})"}) {
+        click.provider_json = conflict;
+        REQUIRE_FALSE(macos_cua_click(click).ok);
+    }
+    MacCuaDrawOptions draw;
+    draw.pid = 42;
+    draw.window_id = 17;
+    draw.points = {{0, 0}, {1, 1}, {2, 2}};
+    draw.segment_durations_ms = {20, 10001};
+    REQUIRE_FALSE(macos_cua_draw(draw).ok);
+    draw.segment_durations_ms = {20, 40};
+    draw.steps = 201;
+    REQUIRE_FALSE(macos_cua_draw(draw).ok);
+    REQUIRE(fixture.calls().empty());
+}
+
+TEST_CASE("CUA requires the entire batch to be acknowledged even on a zero exit") {
+    Fixture fixture;
+    MacCuaDrawOptions draw;
+    draw.pid = 42;
+    draw.window_id = 17;
+    draw.points = {{1, 2}, {3, 4}, {5, 6}};
+    for (const auto* response : {
+             "", R"({"ok":true})",
+             R"({"ok":false,"code":"invalid_batch","failed_step":1,"executed":0})",
+             R"({"ok":true,"total":2,"executed":2,"failed_step":null,"steps":[{"ok":true,"index":1},{"ok":true,"index":0}]})"}) {
+        fixture.config({{"tool_stdout", {{"run_steps", response}}}});
+        const auto result = macos_cua_draw(draw);
+        REQUIRE_FALSE(result.ok);
+        REQUIRE(result.error.find("confirmed successful segments: 0") != std::string::npos);
+    }
+    REQUIRE(fixture.requests("run_steps").size() == 4);
+    REQUIRE(fixture.requests("drag").empty());
+}
+
+TEST_CASE("CUA preserves old captures on invalid images and resolves exact decimal window IDs") {
+    Fixture fixture;
+    const auto file = fixture.directory / "before.png";
+    std::ofstream(file) << "previous";
+    MacCuaScreenshotOptions options{.window_id = 9007199254740993ULL, .output_path = file};
+    const auto windows = R"({"windows":[{"window_id":"9007199254740993","pid":42}]})";
+    fixture.config({{"tool_stdout", {{"list_windows", windows}}}, {"write_screenshot", true}, {"invalid_bytes", "bad image"}});
+    REQUIRE_FALSE(macos_cua_screenshot(options).ok);
+    std::string previous;
+    { std::ifstream input(file); std::getline(input, previous); }
+    REQUIRE(previous == "previous");
+    const auto requests = fixture.requests("get_window_state");
+    REQUIRE(requests.size() == 1);
+    REQUIRE(requests[0]["window_id"] == options.window_id);
+    REQUIRE(requests[0]["pid"] == 42);
+    fixture.config({{"tool_stdout", {{"list_windows", R"({"windows":[{"window_id":"9007199254740993","pid":null}]})"}}}});
+    const auto result = macos_cua_screenshot(options);
+    REQUIRE_FALSE(result.ok);
+    REQUIRE(result.error.find("PID") != std::string::npos);
+    REQUIRE(fixture.requests("get_window_state").size() == 1);
+}
+
+TEST_CASE("Driver update checks cannot cache a malformed response as current") {
+    Fixture fixture;
+    fixture.config({{"check_reply", json::object()}});
+    REQUIRE_FALSE(cua_update(true).ok);
+    REQUIRE(fixture.count("update") == 0);
+    REQUIRE_FALSE(std::filesystem::exists(fixture.directory / "state" / "update-state.json"));
+    fixture.config({{"current", "0.76.3"}, {"latest", "0.76.4"}});
+    const auto result = cua_update(true);
+    INFO(result.error);
+    REQUIRE(result.ok);
+    REQUIRE(json::parse(result.message)["installed_version"] == "cua-driver 0.76.4");
 }

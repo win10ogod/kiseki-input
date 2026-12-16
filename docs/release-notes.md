@@ -10,6 +10,10 @@ After installation, open a new terminal and run `kiseki --version`. To begin CUA
 
 The embedded configuration WebUI (`kiseki config-ui`) binds to loopback only by default (`--allow-non-loopback` is required for non-loopback interfaces) and enforces CSRF tokens plus `Host`/`Origin` validation. See [SECURITY.md](https://github.com/win10ogod/kiseki-input/blob/master/SECURITY.md) for the security architecture and checksum verification steps.
 
-CUA convenience commands follow Cua Driver 0.49.9: element actions send `element_token` (`--element-index` needs `--snapshot-id`), `state` exposes the Driver's bounds (`--max-elements`, `--max-image-dimension`, `--since`, …) and takes no screenshot without `--output`, `text` keeps the Driver's batched typing unless `--delay-ms` is given, `draw` batches its segments through `run_steps`, JPEG capture is offered where the Driver supports it, and `session state` was removed with the Driver's `get_session_state`. See `docs/cua.md`.
+Kiseki now targets the Cua Driver 0.76.4 source contract. `kiseki background cua catalog` prints the installed tools, CLI commands, schemas and routes. `kiseki background cua mcp` streams requests and responses directly. `call`, `tool` and tool shortcuts accept `--file -` for JSON on stdin. The optional Driver uses the selected official update channel.
+
+`kiseki cua providers` discovers optional Cua programs without running them. `kiseki cua catalog` and the SDK command families use the installed general Cua CLI. Lume, Spaces, Cua Bench, Cua-S1 and Cuabot launch only when explicitly invoked.
+
+Batch completion, session recovery, screenshot validation, macro preflight and teaching bundle writes now reject inconsistent results. Use a fresh output directory for a new recording. Linux desktop commands accept the same `--state-dir` throughout a workflow.
 
 Read the [installation guide](https://github.com/win10ogod/kiseki-input/blob/master/docs/install.md) or open `share/kiseki/install.html` in your installation for step-by-step instructions, agent skill locations, and troubleshooting.

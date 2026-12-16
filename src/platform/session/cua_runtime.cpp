@@ -1,4 +1,5 @@
 #include "platform/session/cua_runtime.hpp"
+#include "core/atomic_file.hpp"
 #include "core/utf8_path.hpp"
 #include "platform/session/cua_process.hpp"
 
@@ -346,57 +347,17 @@ json check_update(const std::filesystem::path& binary, bool bypass_cache) {
     if (payload.contains("error") && !payload["error"].is_null() && payload["error"] != "") {
         throw std::runtime_error("CUA update check failed: " + payload["error"].dump());
     }
+    if (!payload.contains("update_available") || !payload["update_available"].is_boolean() ||
+        string_field(payload, "current_version").empty() || string_field(payload, "latest_version").empty()) {
+        throw std::runtime_error("CUA update check returned incomplete version information");
+    }
     return payload;
 }
 
 void write_state(const std::filesystem::path& path, const json& value) {
-    std::error_code ec;
-    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
-        throw std::runtime_error("refusing to overwrite symlink CUA state file");
-    }
-    const std::string serialized = value.dump(2) + "\n";
-#ifdef _WIN32
-    const auto temporary = path.parent_path() / (path.filename().string() + ".tmp");
-    HANDLE handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot create CUA state temp file");
-    DWORD written = 0;
-    const bool write_ok = WriteFile(handle, serialized.data(), static_cast<DWORD>(serialized.size()), &written, nullptr) != FALSE &&
-                          written == serialized.size() && FlushFileBuffers(handle) != FALSE;
-    CloseHandle(handle);
-    if (!write_ok) {
-        std::filesystem::remove(temporary, ec);
-        throw std::runtime_error("cannot save CUA state: " + path_text(path));
-    }
-    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        std::filesystem::remove(temporary, ec);
-        throw std::runtime_error("cannot replace CUA state: " + path_text(path));
-    }
-#else
-    auto tmpl = (path.parent_path() / (path.filename().string() + ".XXXXXX")).string();
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    const int fd = mkstemp(buf.data());
-    if (fd < 0) throw std::runtime_error("cannot create CUA state temp file");
-    const std::filesystem::path temporary{buf.data()};
-    fchmod(fd, 0600);
-    std::size_t written_total = 0;
-    bool write_ok = true;
-    while (written_total < serialized.size()) {
-        const ssize_t n = write(fd, serialized.data() + written_total, serialized.size() - written_total);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            write_ok = false;
-            break;
-        }
-        written_total += static_cast<std::size_t>(n);
-    }
-    if (write_ok && fsync(fd) != 0) write_ok = false;
-    if (close(fd) != 0) write_ok = false;
-    if (!write_ok || rename(temporary.c_str(), path.c_str()) != 0) {
-        std::filesystem::remove(temporary, ec);
-        throw std::runtime_error("cannot save CUA state: " + path_text(path));
-    }
-#endif
+    std::string error;
+    if (!kiseki::core::write_file_atomically(path, value.dump(2) + "\n", error))
+        throw std::runtime_error{"cannot save CUA state: " + error};
 }
 
 std::filesystem::path update_record(const std::filesystem::path& directory) { return directory / "update-state.json"; }
@@ -488,6 +449,45 @@ std::string running_daemon_version(const std::filesystem::path& binary) {
 OperationResult failure(const std::exception& error) {
     return {.ok = false, .code = 2, .message = "", .error = error.what()};
 }
+}
+
+OperationResult cua_providers() {
+    try {
+        json inventory = json::object();
+        const auto driver = cua_driver_path();
+        inventory["driver"] = {{"found", !driver.empty()}, {"executable", "cua-driver"},
+            {"override", "KISEKI_CUA_DRIVER"}, {"path", path_text(driver)}, {"route", "background cua"}};
+        for (const auto& program : cua_companions) {
+            const auto path = cua_companion_path(program);
+            inventory[program.route] = {{"found", !path.empty()}, {"executable", program.executable},
+                {"override", program.override_name}, {"path", path_text(path)},
+                {"route", std::string{"cua "} + program.route}};
+        }
+        return {.ok = true, .code = 0, .message = inventory.dump(2), .error = ""};
+    } catch (const std::exception& e) { return failure(e); }
+}
+
+OperationResult cua_companion_stdio(const std::string& route, std::vector<std::string> args) {
+    try {
+        for (const auto& program : cua_companions) {
+            if (route != program.route) continue;
+            const auto path = cua_companion_path(program);
+            if (path.empty()) {
+                return {.ok = false, .code = 2, .message = "", .error = std::string{program.executable} +
+                    " not found. Set " + program.override_name + " to an absolute executable path or check kiseki cua providers"};
+            }
+            args.insert(args.begin(), path_text(path));
+            return result(detail::run_stdio(args));
+        }
+        return {.ok = false, .code = 2, .message = "", .error = "Unknown Cua companion: " + route};
+    } catch (const std::exception& e) { return failure(e); }
+}
+
+OperationResult cua_driver_stdio(std::vector<std::string> arguments) {
+    const auto binary = cua_driver_path();
+    if (binary.empty()) return {.ok = false, .code = 2, .message = "", .error = "cua-driver was not found; run kiseki background cua setup"};
+    arguments.insert(arguments.begin(), detail::path_text(std::filesystem::absolute(binary)));
+    return result(detail::run_stdio(arguments));
 }
 
 OperationResult cua_driver_command(const std::vector<std::string>& arguments) {
