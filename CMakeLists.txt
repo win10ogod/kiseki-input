@@ -5,7 +5,7 @@ if(POLICY CMP0156)
     cmake_policy(SET CMP0156 NEW)
 endif()
 
-set(KISEKI_VERSION "0.1.0" CACHE STRING "Kiseki version (release workflow uses the version tag)")
+set(KISEKI_VERSION "0.1.1" CACHE STRING "Kiseki version (release workflow uses the version tag)")
 # project() and installer metadata take a numeric version; --version and the artifact names keep the prerelease suffix.
 string(REGEX REPLACE "-[0-9A-Za-z.-]+$" "" KISEKI_NUMERIC_VERSION "${KISEKI_VERSION}")
 project(KisekiInput VERSION ${KISEKI_NUMERIC_VERSION} LANGUAGES CXX)
