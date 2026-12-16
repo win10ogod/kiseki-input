@@ -50,7 +50,7 @@ export KISEKI_CUA_SESSION="kiseki-task-<short-id>"
 | `daemon is not running` | Run `"$kiseki_exe" background cua setup` (or check custom `KISEKI_CUA_SOCKET` owner) |
 | `screenshot_context_missing` | Run `background cua state --pid "$pid" --window-id "$win_id" --output "$run_dir/frame.png"` right before the `x/y` action |
 | Tree truncated or screenshot downscaled (stderr warning) | Re-run `state` with `--max-elements`, `--query`, `--timeout-ms`, `--full-output`, or `--max-image-dimension 0` |
-| Named session expired | Kiseki retries once on a direct session rejection. Check the window before retrying any partially executed action. |
+| Named session expired (5 min idle) | Kiseki revives your `KISEKI_CUA_SESSION` and repeats the refused call once; a partly executed batch is not repeated, so check the window first. If it still fails, run `background cua session start` |
 | Unknown argument or a new Driver tool | `"$kiseki_exe" background cua tools --json` → `describe <tool> --json` → `call <tool> --file request.json` (pass `session` inside JSON when needed). Older Drivers can use `tools` and `describe <tool>`. |
 | Browser semantic automation | `"$kiseki_exe" background cua browser state\|prepare\|navigate\|click\|type\|dialog\|upload\|download\|pointer\|select --json ...` |
 | Draw multi-segment path | `"$kiseki_exe" background cua draw ...` (each segment is a press-drag-release batched via `run_steps`; not one held stroke) |
@@ -65,4 +65,4 @@ export KISEKI_CUA_SESSION="kiseki-task-<short-id>"
 - `setup`, `windows`, and `launch` prepare the workflow (install missing Driver over HTTPS TLS 1.2+, check updates at most once per 24 hours via cache, start daemon). `status` is read-only.
 - Kiseki-started installs/updates opt out of `cua-driver connect`, `cua-driver test`, shell PATH edits on update, and the Windows elevated logon task.
 - If `setup` reports a warning (e.g. offline update check), keep the warning in your report; an installed Driver remains usable.
-- Full contract and Driver 0.76.4 details: [docs/cua.md](../../../docs/cua.md).
+- Full contract and Driver version details: [docs/cua.md](../../../docs/cua.md).

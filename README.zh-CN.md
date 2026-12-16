@@ -86,7 +86,7 @@ kiseki background cua text  --pid 123 --window-id 456 --element-token CURRENT_TO
 
 `state` 返回窗口的控件树（每行 `[N]`，token 为 `snapshot_id:N`），加 `--output` 时另存截图；点击和输入对着控件 token 做，操作后重新 `state` 确认结果。浏览器有专门的语义快照与动作：`kiseki background cua browser state|prepare|navigate|click|type|dialog|upload|download|pointer|select`。
 
-Kiseki 以 **Cua Driver 0.76.4** 为参考版本。用 `kiseki background cua catalog` 查询已安装的原生命令，`tools --json` 列出工具，`describe NAME --json` 获取参数格式。可以通过 `call NAME --file -` 从管道传入 JSON。详见 [CUA 操作指南](docs/cua.md)。
+当前集成在 Windows、macOS、Linux 上用 **Cua Driver 0.73.7**（当前 stable）检查过。Kiseki 对工具调用做的是转发而不是拷贝 schema，所以更新的 Driver 也能继续用。用 `kiseki background cua catalog` 查询已安装的原生命令，`tools --json` 列出工具，`describe NAME --json` 获取参数格式。可以通过 `call NAME --file -` 从管道传入 JSON。各版本的变化以及 Kiseki 如何对应，详见 [CUA 操作指南](docs/cua.md)。
 
 ## 教学录制
 

@@ -250,7 +250,7 @@ kiseki background cua tools
 kiseki background cua call get_window_state --file request.json
 ```
 
-- **Cua Driver 0.76.4** is the reference for this integration. Use `background cua catalog` for the installed Driver's CLI, `tools --json` for its tools, and `describe NAME --json` for a schema. Use `call NAME --file -` to pipe JSON to any installed tool.
+- **Upstream capabilities without waiting for Kiseki:** `tools`, `describe`, `call`, and `driver -- ...` forward to the installed `cua-driver` without shell interpretation, so its current features (`delivery_mode`, `get_user_input_events`, permission modes, cursor themes, browser tools) are available at once. `background cua catalog` lists the installed Driver's CLI, `tools --json` and `describe NAME --json` return its schemas, `call NAME --file -` reads JSON from a pipe, and `driver --stdio -- ...` connects the terminal or pipe to interactive commands.
 - **Workflow-boundary updates with full opt-out:** `setup`, `windows`, and `launch` install a missing official `cua-driver` and check for updates at workflow start; mid-workflow actions never restart the daemon. Set `KISEKI_CUA_AUTO_UPDATE=0`, `KISEKI_CUA_DRIVER`, or `CUA_DRIVER_RS_VERSION` to pin or disable automatic updates.
 
 See [docs/cua.md](docs/cua.md) for session workflows, snapshot tokens, Windows/Linux/macOS caveats, and environment variables.
