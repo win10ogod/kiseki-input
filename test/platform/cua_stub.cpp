@@ -5,6 +5,9 @@
 #include <iterator>
 #include <cstdlib>
 #include <nlohmann/json.hpp>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 static void write_png(std::ostream& out) {
     // A complete one-pixel PNG (including IDAT and IEND).
@@ -30,7 +33,20 @@ int main(int argc, char** argv) {
     json environment = json::object();
     for (const auto* name : {"CUA_DRIVER_NO_CONNECT", "CUA_DRIVER_NO_TEST", "CUA_DRIVER_NO_MODIFY_PATH", "CUA_DRIVER_RS_NO_MODIFY_PATH"})
         if (const auto* value = std::getenv(name)) environment[name] = value;
-    std::ofstream(directory / "calls.jsonl", std::ios::app) << json{{"args", args}, {"stdin", input}, {"env", environment}}.dump() << '\n';
+    // The detached serve process and the first status probe can log at the same time.
+    const auto record = json{{"args", args}, {"stdin", input}, {"env", environment}}.dump() + '\n';
+#ifdef _WIN32
+    // FILE_APPEND_DATA appends in a single write, without the CRT's seek-to-end race.
+    const auto log = CreateFileW((directory / "calls.jsonl").c_str(), FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (log == INVALID_HANDLE_VALUE) return 1;
+    DWORD written = 0;
+    const auto logged = WriteFile(log, record.data(), static_cast<DWORD>(record.size()), &written, nullptr);
+    CloseHandle(log);
+    if (!logged || written != record.size()) return 1;
+#else
+    std::ofstream(directory / "calls.jsonl", std::ios::app) << record;
+#endif
     if (args.empty()) return 2;
     auto current = config.value("current", "0.24.0");
     if (std::ifstream version(directory / "version"); version) std::getline(version, current);
