@@ -1059,30 +1059,35 @@ TEST_CASE("background desktop integrated commands call injected backend") {
     };
     dependencies.background_desktop_launch = [&](const kiseki::cli::BackgroundDesktopLaunchOptions& options, kiseki::cli::Io) {
         REQUIRE(options.display == ":99");
+        REQUIRE(options.state_directory == state_dir);
         REQUIRE(options.command == "xterm");
         calls.push_back("launch");
         return 0;
     };
     dependencies.background_desktop_screenshot = [&](const kiseki::cli::BackgroundDesktopScreenshotOptions& options, kiseki::cli::Io) {
         REQUIRE(options.display == ":99");
+        REQUIRE(options.state_directory == state_dir);
         REQUIRE(options.output_path == screenshot_path);
         calls.push_back("screenshot");
         return 0;
     };
     dependencies.background_desktop_text = [&](const kiseki::cli::BackgroundDesktopTextOptions& options, kiseki::cli::Io) {
         REQUIRE(options.display == ":99");
+        REQUIRE(options.state_directory == state_dir);
         REQUIRE(options.text == "abc");
         calls.push_back("text");
         return 0;
     };
     dependencies.background_desktop_key = [&](const kiseki::cli::BackgroundDesktopKeyOptions& options, kiseki::cli::Io) {
         REQUIRE(options.display == ":99");
+        REQUIRE(options.state_directory == state_dir);
         REQUIRE(options.key == "enter");
         calls.push_back("key");
         return 0;
     };
     dependencies.background_desktop_mouse = [&](const kiseki::cli::BackgroundDesktopMouseOptions& options, kiseki::cli::Io) {
         REQUIRE(options.display == ":99");
+        REQUIRE(options.state_directory == state_dir);
         REQUIRE(options.x == 10);
         REQUIRE(options.y == 20);
         REQUIRE(options.click == "left");
@@ -1096,27 +1101,27 @@ TEST_CASE("background desktop integrated commands call injected backend") {
                 kiseki::cli::Io{out, err},
                 dependencies) == 0);
     REQUIRE(kiseki::cli::run(
-                {"background", "desktop", "launch", "--display", ":99", "--command", "xterm"},
+                {"background", "desktop", "launch", "--display", ":99", "--state-dir", state_dir.string(), "--command", "xterm"},
                 config_path,
                 kiseki::cli::Io{out, err},
                 dependencies) == 0);
     REQUIRE(kiseki::cli::run(
-                {"background", "desktop", "screenshot", "--display", ":99", "--output", screenshot_path.string()},
+                {"background", "desktop", "screenshot", "--display", ":99", "--state-dir", state_dir.string(), "--output", screenshot_path.string()},
                 config_path,
                 kiseki::cli::Io{out, err},
                 dependencies) == 0);
     REQUIRE(kiseki::cli::run(
-                {"background", "desktop", "text", "--display", ":99", "--text", "abc"},
+                {"background", "desktop", "text", "--display", ":99", "--state-dir", state_dir.string(), "--text", "abc"},
                 config_path,
                 kiseki::cli::Io{out, err},
                 dependencies) == 0);
     REQUIRE(kiseki::cli::run(
-                {"background", "desktop", "key", "--display", ":99", "--key", "enter"},
+                {"background", "desktop", "key", "--display", ":99", "--state-dir", state_dir.string(), "--key", "enter"},
                 config_path,
                 kiseki::cli::Io{out, err},
                 dependencies) == 0);
     REQUIRE(kiseki::cli::run(
-                {"background", "desktop", "mouse", "--display", ":99", "--x", "10", "--y", "20", "--click", "left"},
+                {"background", "desktop", "mouse", "--display", ":99", "--state-dir", state_dir.string(), "--x", "10", "--y", "20", "--click", "left"},
                 config_path,
                 kiseki::cli::Io{out, err},
                 dependencies) == 0);
@@ -1840,6 +1845,63 @@ TEST_CASE("macro validate rejects malformed steps") {
     REQUIRE(result.code == 2);
     REQUIRE(result.out.empty());
     REQUIRE(result.err.find("mouse step requires both x and y") != std::string::npos);
+}
+
+TEST_CASE("macro validation rejects invalid background targets, image extensions and mouse options") {
+    const TempConfigDirectory temp;
+    const auto macro = temp.file("bad-options.json");
+    for (const auto* step : {
+             R"({"type":"background-screenshot","output":"screen.png"})",
+             R"({"type":"screenshot","output":"frame.jpg"})",
+             R"({"type":"background-mouse","targetPid":7,"x":1,"y":2,"heldButtons":"invalid"})",
+             R"({"type":"mouse","x":20,"y":30,"absolute":false,"click":"left"})"}) {
+        write_text(macro, std::string{R"({"steps":[)"} + step + "]}");
+        const auto result = run_cli({"macro", "validate", "--file", macro.string()}, temp.file("config.json"));
+        REQUIRE(result.code == 2);
+        REQUIRE_FALSE(result.err.empty());
+    }
+}
+
+TEST_CASE("teach annotate checks sparse frame and event IDs before replacing the file") {
+    const TempConfigDirectory temp;
+    const auto dir = temp.file("session");
+    std::filesystem::create_directories(dir);
+    write_text(dir / "frames.json", R"({"frames":[{"index":7}]})");
+    write_text(dir / "events.jsonl", R"({"index":12})");
+    const auto annotate = [&](std::string field, std::string index) {
+        return run_cli({"teach", "annotate", "--session", dir.string(), field, index, "--text", "note"},
+                       temp.file("config.json"));
+    };
+    REQUIRE(annotate("--frame-index", "7").code == 0);
+    REQUIRE(annotate("--event-index", "12").code == 0);
+    REQUIRE(annotate("--frame-index", "0").code != 0);
+    REQUIRE(annotate("--event-index", "0").code != 0);
+    std::ifstream file{dir / "annotations.json"};
+    const auto entries = nlohmann::json::parse(file).at("annotations");
+    REQUIRE(entries.size() == 2);
+    REQUIRE(entries[0]["frameIndex"] == 7);
+    REQUIRE(entries[1]["eventIndex"] == 12);
+}
+
+TEST_CASE("teach annotate follows manifest paths for frames, events and annotations") {
+    const TempConfigDirectory temp;
+    const auto dir = temp.file("session");
+    std::filesystem::create_directories(dir / "data");
+    write_text(dir / "manifest.json", R"({"framesFile":"data/f.json","eventsFile":"data/e.jsonl","annotationsFile":"data/a.json"})");
+    write_text(dir / "data/f.json", R"({"frames":[{"index":0}]})");
+    write_text(dir / "data/e.jsonl", R"({"index":12})");
+    const auto annotate = [&]() {
+        return run_cli({"teach", "annotate", "--session", dir.string(), "--frame-index", "0",
+                        "--event-index", "12", "--text", "note"}, temp.file("config.json"));
+    };
+    REQUIRE(annotate().code == 0);
+    const auto saved = nlohmann::json::parse(std::ifstream{dir / "data/a.json"});
+    REQUIRE(saved.at("annotations").at(0).at("eventIndex") == 12);
+    REQUIRE_FALSE(std::filesystem::exists(dir / "annotations.json"));
+
+    write_text(dir / "manifest.json", R"({"framesFile":"data/f.json","eventsFile":"data/e.jsonl","annotationsFile":"../outside.json"})");
+    REQUIRE(annotate().code != 0);
+    REQUIRE_FALSE(std::filesystem::exists(temp.file("outside.json")));
 }
 
 TEST_CASE("teach record passes teaching bundle options to backend") {

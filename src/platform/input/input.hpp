@@ -4,6 +4,7 @@
 #include <vector>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 
 #include "platform/result.hpp"
@@ -90,6 +91,7 @@ bool system_input_available();
 bool driver_input_available();
 bool background_window_input_available();
 
+std::optional<std::vector<std::string>> parse_held_buttons(std::string buttons);
 bool key_supported(const std::string &key);
 OperationResult key_action(const std::string &key, bool down, const std::string &backend = "auto",
                            bool cleanup_only = false);
