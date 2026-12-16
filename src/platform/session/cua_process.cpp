@@ -142,17 +142,14 @@ ProcessResult launch(const std::vector<std::string>& args, const std::filesystem
     }
 #ifdef _WIN32
     SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-    const auto inherited_stream = [](DWORD stream) {
+    const auto inherited_stream = [&](DWORD stream) {
         const auto source = GetStdHandle(stream);
-        HANDLE copy = INVALID_HANDLE_VALUE;
-        if (source && source != INVALID_HANDLE_VALUE &&
-            DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy, 0, TRUE, DUPLICATE_SAME_ACCESS))
-            return copy;
-        // GUI launches can lack a console stream. Do not redirect a valid pipe to NUL.
-        if (source && source != INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
-        SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-        return CreateFileW(L"NUL", stream == STD_INPUT_HANDLE ? GENERIC_READ : GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (!source || source == INVALID_HANDLE_VALUE) // a parent without a console has no such stream
+            return CreateFileW(L"NUL", stream == STD_INPUT_HANDLE ? GENERIC_READ : GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE copy = nullptr;
+        return DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy, 0, TRUE, DUPLICATE_SAME_ACCESS)
+            ? copy : INVALID_HANDLE_VALUE;
     };
     const HANDLE in = stdio ? inherited_stream(STD_INPUT_HANDLE) : CreateFileW(input.c_str(), GENERIC_READ, FILE_SHARE_READ, &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     const HANDLE out = stdio ? inherited_stream(STD_OUTPUT_HANDLE) : CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -191,10 +188,6 @@ ProcessResult launch(const std::vector<std::string>& args, const std::filesystem
         }
     }
 
-    if (stdio && !has_attr_list) {
-        for (const auto handle : {in, out, err}) CloseHandle(handle);
-        return {2, "", "cannot restrict inherited Driver stream handles"};
-    }
     const std::wstring app_wide = wide(args.front());
     const wchar_t* app_name = has_path_separator(app_wide) ? app_wide.c_str() : nullptr;
     std::wstring command;

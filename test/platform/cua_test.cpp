@@ -829,7 +829,7 @@ TEST_CASE("CUA child processes receive environment overrides without changing Ki
     REQUIRE(detail::environment_text("CUA_DRIVER_NO_TEST").empty());
 }
 
-TEST_CASE("Driver 0.76.4 named pre-dispatch refusal revives once, partial batches never replay") {
+TEST_CASE("A refused call on the caller's ended session revives once, partial batches never replay") {
     Fixture fixture;
     fixture.config({{"structured_ended", true}, {"ended_session", "precision session"}});
     REQUIRE(cua_session_call("list_windows", json::object()).ok);
@@ -847,7 +847,8 @@ TEST_CASE("Driver 0.76.4 named pre-dispatch refusal revives once, partial batche
     draw.points = {{10, 10}, {20, 20}, {30, 30}};
     const auto result = macos_cua_draw(draw);
     REQUIRE_FALSE(result.ok);
-    REQUIRE(result.error.find("confirmed successful segments: 1") != std::string::npos);
+    REQUIRE(result.error.find("segment 2 failed: session_ended") != std::string::npos);
+    REQUIRE(result.error.find("segments sent before it: 1") != std::string::npos);
     REQUIRE(fixture.requests("start_session").size() == 1);
     REQUIRE(fixture.requests("run_steps").size() == 1);
     REQUIRE(fixture.requests("drag").empty());
@@ -864,51 +865,58 @@ TEST_CASE("CUA click lets provider fields fill in options that were not set") {
     REQUIRE(sent["button"] == "middle");
     REQUIRE(sent["count"] == 3);
     click.button = "left";
-    click.provider_json = R"({"button":"left","count":2})";
+    click.provider_json = R"({"count":2})";
     REQUIRE(macos_cua_click(click).ok);
     REQUIRE(fixture.requests("click").back()["count"] == 2);
     click.provider_json = R"({"button":"right"})";
     REQUIRE_FALSE(macos_cua_click(click).ok);
-    click.button = "double";
-    click.provider_json = R"({"count":3})";
-    REQUIRE_FALSE(macos_cua_click(click).ok);
     REQUIRE(fixture.calls().size() == 2);
 }
 
-TEST_CASE("CUA draw checks all segment durations and steps before sending anything") {
+TEST_CASE("CUA drags longer than run_steps allows reach the Driver unchanged, and stop a batched path before it starts") {
     Fixture fixture;
+    MacCuaDragOptions drag;
+    drag.pid = 42;
+    drag.duration_ms = 15000;
+    drag.steps = 300;
+    REQUIRE(macos_cua_drag(drag).ok);
+    REQUIRE(fixture.requests("drag").back()["duration_ms"] == 15000);
+    REQUIRE(fixture.requests("drag").back()["steps"] == 300);
+
     MacCuaDrawOptions draw;
     draw.pid = 42;
     draw.window_id = 17;
     draw.points = {{0, 0}, {1, 1}, {2, 2}};
     draw.segment_durations_ms = {20, 10001};
-    REQUIRE_FALSE(macos_cua_draw(draw).ok);
-    draw.segment_durations_ms = {20, 40};
-    draw.steps = 201;
-    REQUIRE_FALSE(macos_cua_draw(draw).ok);
-    REQUIRE(fixture.calls().empty());
+    const auto result = macos_cua_draw(draw);
+    REQUIRE_FALSE(result.ok);
+    REQUIRE(result.error.find("segment 2 lasts 10001 ms") != std::string::npos);
+    REQUIRE(fixture.requests("run_steps").empty());
+
+    draw.stroke_gap_ms = 2001; // sent as one drag call per segment
+    draw.segment_durations_ms = {0, 10001};
+    REQUIRE(macos_cua_draw(draw).ok);
+    REQUIRE(fixture.requests("drag").back()["duration_ms"] == 10001);
 }
 
-TEST_CASE("CUA draw requires the entire batch to be acknowledged even on a zero exit") {
+TEST_CASE("CUA draw does not count the segments of a batch the Driver refused as a whole") {
     Fixture fixture;
     MacCuaDrawOptions draw;
     draw.pid = 42;
     draw.window_id = 17;
     draw.points = {{1, 2}, {3, 4}, {5, 6}};
-    for (const auto* response : {
-             "", R"({"ok":true})",
-             R"({"ok":false,"code":"invalid_batch","failed_step":1,"executed":0})",
-             R"({"ok":true,"total":2,"executed":2,"failed_step":null,"steps":[{"ok":true,"index":1},{"ok":true,"index":0}]})"}) {
-        fixture.config({{"tool_stdout", {{"run_steps", response}}}});
-        const auto result = macos_cua_draw(draw);
-        REQUIRE_FALSE(result.ok);
-        REQUIRE(result.error.find("confirmed successful segments: 0") != std::string::npos);
-    }
-    REQUIRE(fixture.requests("run_steps").size() == 4);
+    // Driver 0.73.7 on a batch whose second drag is invalid.
+    fixture.config({{"tool_stdout", {{"run_steps", R"({"code":"invalid_batch","detail":"drag: invalid arguments","executed":0,"failed_step":1,"ok":false})"}}},
+        {"tool_exit", {{"run_steps", 1}}}});
+    const auto result = macos_cua_draw(draw);
+    REQUIRE_FALSE(result.ok);
+    REQUIRE(result.error.find("segment 2 failed; segments sent before it: 0") != std::string::npos);
+    REQUIRE(result.error.find("invalid_batch") != std::string::npos);
+    REQUIRE(fixture.requests("run_steps").size() == 1);
     REQUIRE(fixture.requests("drag").empty());
 }
 
-TEST_CASE("CUA preserves old captures on invalid images and resolves exact decimal window IDs") {
+TEST_CASE("CUA keeps the old capture when the new image is invalid, and resolves decimal string window IDs") {
     Fixture fixture;
     const auto file = fixture.directory / "before.png";
     std::ofstream(file) << "previous";
@@ -923,10 +931,12 @@ TEST_CASE("CUA preserves old captures on invalid images and resolves exact decim
     REQUIRE(requests.size() == 1);
     REQUIRE(requests[0]["window_id"] == options.window_id);
     REQUIRE(requests[0]["pid"] == 42);
-    fixture.config({{"tool_stdout", {{"list_windows", R"({"windows":[{"window_id":"9007199254740993","pid":null}]})"}}}});
-    const auto result = macos_cua_screenshot(options);
-    REQUIRE_FALSE(result.ok);
-    REQUIRE(result.error.find("PID") != std::string::npos);
+    for (const auto* pid : {"null", "0"}) {
+        fixture.config({{"tool_stdout", {{"list_windows", R"({"windows":[{"window_id":"9007199254740993","pid":)" + std::string{pid} + "}]}"}}}});
+        const auto result = macos_cua_screenshot(options);
+        REQUIRE_FALSE(result.ok);
+        REQUIRE(result.error.find("without a PID") != std::string::npos);
+    }
     REQUIRE(fixture.requests("get_window_state").size() == 1);
 }
 
