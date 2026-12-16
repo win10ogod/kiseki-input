@@ -897,7 +897,8 @@ OperationResult send_text_with_cgevent(const std::string& text) {
     if (!mac_state().ready())
         return fail("CGEventSourceCreate failed");
 
-    CFStringRef value = CFStringCreateWithCString(kCFAllocatorDefault, text.c_str(), kCFStringEncodingUTF8);
+    CFStringRef value = CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(text.data()),
+                                                static_cast<CFIndex>(text.size()), kCFStringEncodingUTF8, false);
     if (value == nullptr) {
         return fail("failed to decode text");
     }
@@ -909,9 +910,12 @@ OperationResult send_text_with_cgevent(const std::string& text) {
     }
     CFRelease(value);
 
-    constexpr CFIndex chunk_size = 64;
-    for (CFIndex offset = 0; offset < length; offset += chunk_size) {
-        const auto chunk = static_cast<UniCharCount>(std::min(chunk_size, length - offset));
+    // Quartz can truncate payloads beyond 20 UTF-16 units. Keep surrogate pairs in one event.
+    constexpr CFIndex chunk_size = 20;
+    for (CFIndex offset = 0; offset < length;) {
+        auto chunk = static_cast<UniCharCount>(std::min(chunk_size, length - offset));
+        if (offset + chunk < length && CFStringIsSurrogateHighCharacter(characters[offset + chunk - 1]))
+            --chunk;
         CGEventRef down = CGEventCreateKeyboardEvent(nullptr, 0, true);
         CGEventRef up = CGEventCreateKeyboardEvent(nullptr, 0, false);
         if (down == nullptr || up == nullptr) {
@@ -925,6 +929,7 @@ OperationResult send_text_with_cgevent(const std::string& text) {
         mac_state().post(up);
         CFRelease(down);
         CFRelease(up);
+        offset += chunk;
         if (!wait_input_ms(1)) return fail("input cancelled");
     }
     return ok("text input sent through macOS CGEvent");
@@ -2526,6 +2531,11 @@ OperationResult mouse_drag_absolute(const std::vector<MousePoint> &points, const
 
 OperationResult mouse_action(const MouseOptions& options) {
     const auto click = lower_copy(options.click);
+#ifdef __APPLE__
+    // Quartz uses the opposite horizontal sign. Reject an unrepresentable delta before moving.
+    if (options.hwheel == std::numeric_limits<int>::min())
+        return fail("horizontal wheel delta is out of range for macOS");
+#endif
     if (!supported_mouse_click(click))
         return fail("unsupported mouse click: " + click);
     if (options.click_count < 1 || options.click_interval_ms < 0 || options.hold_ms < 0)

@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
             {"selected_channel", config.value("channel", "stable")}, {"update_available", config.value("latest", current) != current}, {"error", nullptr}};
     } else if (args[0] == "update") {
         if (config.contains("update_error")) { std::cerr << config["update_error"].get<std::string>(); return 8; }
-        std::ofstream(directory / "version") << config.value("latest", current);
+        std::ofstream(directory / "version") << config.value("installed", config.value("latest", current));
         if (config.value("stop_on_update", true)) std::ofstream(directory / "stopped");
         std::cout << "updated";
         // The official POSIX installer stops every cua-driver process, including the updater that started it.

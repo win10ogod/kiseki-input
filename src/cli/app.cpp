@@ -598,13 +598,14 @@ std::vector<std::string> replace_command_tail(
 std::size_t first_command_index(const std::vector<std::string>& args) {
     for (std::size_t index = 0; index < args.size(); ++index) {
         const auto& arg = args[index];
-        if (arg == "--config") {
+        if (arg == "--config" || arg == "--driver-type" || arg == "--driver-arg") {
             if (index + 1 < args.size()) {
                 ++index;
             }
             continue;
         }
-        if (arg.rfind("--config=", 0) == 0) {
+        if (arg.starts_with("--config=") || arg.starts_with("--driver-type=") || arg.starts_with("--driver-arg=") ||
+            arg == "--driver-reverify" || arg.starts_with("--driver-reverify=")) {
             continue;
         }
         return index;
@@ -612,27 +613,22 @@ std::size_t first_command_index(const std::vector<std::string>& args) {
     return args.size();
 }
 
-bool has_help_flag(const std::vector<std::string>& args) {
-    // Only treat -h / --help as help flags when not passed as a value to a preceding
-    // value-taking option and not appearing after '--'.
-    bool expect_value = false;
-    for (const auto& arg : args) {
+bool has_help_flag(const CLI::App& app, const std::vector<std::string>& args) {
+    // Only real help requests may use the help-only background command tree.
+    // The same spelling (e.g. --json) can be a flag or take a value on different commands.
+    const CLI::App* command = &app;
+    for (std::size_t index = 0; index < args.size(); ++index) {
+        const auto& arg = args[index];
         if (arg == "--") {
             return false;
-        }
-        if (expect_value) {
-            expect_value = false;
-            continue;
         }
         if (arg == "--help" || arg == "-h") {
             return true;
         }
-        if (arg == "--text" || arg == "--command" || arg == "--arg" || arg == "--name" ||
-            arg == "--title" || arg == "--target-title" || arg == "--query" || arg == "--json" ||
-            arg == "--key" || arg == "--keys" || arg == "--file" || arg == "-f" ||
-            arg == "--output" || arg == "-o" || arg == "--config" || arg == "--display" ||
-            arg == "--bundle-id" || arg == "--launch-path" || arg == "--url") {
-            expect_value = true;
+        if (const auto* subcommand = command->get_subcommand_no_throw(arg)) {
+            command = subcommand;
+        } else if (const auto* option = command->get_option_no_throw(arg); option && option->get_items_expected_min() > 0) {
+            ++index;
         }
     }
     return false;
@@ -659,13 +655,9 @@ nlohmann::json version_json() {
     };
 }
 
-std::vector<std::string> normalize_integrated_commands(const std::vector<std::string>& args) {
-    if (has_help_flag(args)) {
-        return args;
-    }
-
+std::vector<std::string> normalize_integrated_commands(const CLI::App& app, const std::vector<std::string>& args) {
     const auto command_index = first_command_index(args);
-    if (command_index >= args.size() || args[command_index] != "background") {
+    if (command_index >= args.size() || args[command_index] != "background" || has_help_flag(app, args)) {
         return args;
     }
 
@@ -2993,7 +2985,7 @@ int run(
         state->add_option("--tree-format", mac_background_state_options.tree_format, "markdown (Driver default), elements (per-row element_token and frame) or both");
         state->add_option("--since", mac_background_state_options.since, "snapshot_id (or latest) of an earlier read of this window: return only what changed");
         state->add_flag("--full-output", mac_background_state_options.full_output, "Both tree formats, all metadata and the platform's own walk limits");
-        state->add_flag("--no-tree", mac_background_state_options.no_tree, "Screenshot only (needs --output); the current snapshot's tokens stay valid");
+        state->add_flag("--no-tree", mac_background_state_options.no_tree, "Screenshot only (needs --output). Check invalidated_snapshot_ids before reusing tokens.");
         state->add_flag("--verbose", mac_background_state_options.verbose, "Include the Driver's _note and capability report");
         if (bind) state->callback([&, state_max_elements, state_max_depth, state_timeout, state_image]() {
             if (!dependencies.mac_background_state) {
@@ -3699,7 +3691,7 @@ int run(
         return 2;
     }
 
-    const auto normalized_args = normalize_integrated_commands(args);
+    const auto normalized_args = normalize_integrated_commands(app, args);
     std::vector<std::string> parse_args;
     parse_args.reserve(normalized_args.size() + 1);
     parse_args.emplace_back("kiseki");
@@ -3714,7 +3706,7 @@ int run(
     try {
         app.parse(static_cast<int>(argv.size()), argv.data());
     } catch (const CLI::ParseError& error) {
-        return app.exit(error, io.out, io.err);
+        return app.exit(error, io.out, io.err) == 0 ? 0 : 2;
     } catch (const std::exception& error) {
         io.err << error.what() << '\n';
         return 2;

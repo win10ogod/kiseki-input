@@ -41,9 +41,52 @@ TEST_CASE("CUA lifecycle and raw native commands preserve their CLI arguments") 
     REQUIRE(nlohmann::json::parse(calls.back().json_arguments)["steps"] == 100000);
     REQUIRE(run({"background", "cua", "driver", "--", "channel", "status", "--json"}) == 0);
     REQUIRE(calls.back().driver_arguments == std::vector<std::string>{"channel", "status", "--json"});
+    REQUIRE(run({"background", "cua", "driver", "--", "call", "--help"}) == 0);
+    REQUIRE(calls.back().driver_arguments == std::vector<std::string>{"call", "--help"});
     const auto count = calls.size();
     REQUIRE(run({"background", "cua", "call", "click", "--json", "{}", "--file", "request.json"}) != 0);
     REQUIRE(calls.size() == count);
+}
+
+TEST_CASE("Background dispatch distinguishes global options, literal help values and help flags") {
+    std::ostringstream out, err;
+    kiseki::cli::Dependencies dependencies;
+    int calls = 0;
+    dependencies.mac_background_windows = [&](const kiseki::cli::MacBackgroundWindowsOptions& options, kiseki::cli::Io) {
+        ++calls;
+        REQUIRE(options.app == "--help");
+        return 0;
+    };
+    dependencies.mac_background_status = [&](const auto&, kiseki::cli::Io) {
+        ++calls;
+        return 0;
+    };
+    const auto run = [&](std::vector<std::string> args) {
+        return kiseki::cli::run(args, "unused-cua-config.json", {out, err}, dependencies);
+    };
+    REQUIRE(run({"background", "cua", "windows", "--app", "--help"}) == 0);
+    REQUIRE(calls == 1);
+    REQUIRE(run({"--driver-type", "any", "--driver-arg=1", "--driver-reverify", "background", "cua", "status"}) == 0);
+    REQUIRE(calls == 2);
+    REQUIRE(out.str().empty());
+    REQUIRE(run({"background", "window", "screenshot", "--json", "--help"}) == 0);
+    REQUIRE(out.str().find("kiseki background window screenshot") != std::string::npos);
+    REQUIRE(run({"background", "cua", "state", "--help"}) == 0);
+    REQUIRE(out.str().find("invalidated_snapshot_ids") != std::string::npos);
+    REQUIRE(calls == 2);
+}
+
+TEST_CASE("CLI usage errors return 2 and help still succeeds") {
+    std::ostringstream out, err;
+    const auto run = [&](std::vector<std::string> args) {
+        return kiseki::cli::run(args, "unused-config.json", {out, err}, {});
+    };
+    REQUIRE(run({"input", "key"}) == 2);
+    REQUIRE(run({"input", "mouse", "--click-count", "-1"}) == 2);
+    REQUIRE(run({"background", "cua", "state", "--unknown"}) == 2);
+    REQUIRE_FALSE(err.str().empty());
+    REQUIRE(run({"input", "key", "--help"}) == 0);
+    REQUIRE_FALSE(out.str().empty());
 }
 
 TEST_CASE("CUA CLI accepts a native launch path and full snapshot target identity") {
