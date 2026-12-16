@@ -23,21 +23,25 @@ struct BackgroundDesktopStopOptions {
 struct BackgroundDesktopLaunchOptions {
     std::string display;
     std::string command;
+    std::filesystem::path state_directory;
 };
 
 struct BackgroundDesktopScreenshotOptions {
     std::string display;
     std::filesystem::path output_path;
+    std::filesystem::path state_directory;
 };
 
 struct BackgroundDesktopTextOptions {
     std::string display;
     std::string text;
+    std::filesystem::path state_directory;
 };
 
 struct BackgroundDesktopKeyOptions {
     std::string display;
     std::string key;
+    std::filesystem::path state_directory;
 };
 
 struct BackgroundDesktopMouseOptions {
@@ -45,6 +49,7 @@ struct BackgroundDesktopMouseOptions {
     int x = 0;
     int y = 0;
     std::string click = "none";
+    std::filesystem::path state_directory;
 };
 
 struct BackgroundDesktopStatusOptions {

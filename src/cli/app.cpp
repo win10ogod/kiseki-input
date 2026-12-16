@@ -876,15 +876,18 @@ bool optional_bool(const nlohmann::json& object, const char* key, bool fallback)
     return object.at(key).get<bool>();
 }
 
-TargetOptions optional_target_options(const nlohmann::json& object) {
+TargetOptions required_target_options(const nlohmann::json& object) {
     const int pid = optional_int(object, "targetPid", 0);
     if (pid < 0)
         throw std::runtime_error{"targetPid must be non-negative"};
-    return TargetOptions{
+    const auto target = TargetOptions{
         .title = optional_string(object, "targetTitle", ""),
         .pid = static_cast<std::uint32_t>(pid),
         .window_id = optional_string(object, "targetWindowId", ""),
     };
+    if (!target.pid && target.title.empty() && target.window_id.empty())
+        throw std::runtime_error{"background step requires targetTitle, targetPid or targetWindowId"};
+    return target;
 }
 
 void require_no_partial_mouse_position(const MacroStep& step) {
@@ -968,8 +971,10 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
             {"dx", "dy", "x", "y", "absolute", "click", "clickCount", "clickIntervalMs", "holdMs", "wheel", "hwheel"});
         if (step.type == "background-mouse") {
             fields({"targetTitle", "targetPid", "targetWindowId", "heldButtons", "receiverWindowId"});
-            step.target = optional_target_options(step_json);
+            step.target = required_target_options(step_json);
             step.held_buttons = optional_string(step_json, "heldButtons", "");
+            if (!kiseki::platform::input::parse_held_buttons(step.held_buttons))
+                throw std::runtime_error{"invalid heldButtons"};
             step.receiver_window_id = optional_string(step_json, "receiverWindowId", "");
             if (!step_json.contains("x") || !step_json.contains("y"))
                 throw std::runtime_error{"background-mouse requires x and y"};
@@ -993,6 +998,8 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
         step.absolute = optional_bool(step_json, "absolute", step.has_x && step.has_y);
         step.click = optional_string(step_json, "click", "none");
         require_no_partial_mouse_position(step);
+        if (step.has_x && !step.absolute)
+            throw std::runtime_error{"relative mouse movement requires dx and dy instead of x and y"};
         const std::set<std::string> clicks{"none",      "left",    "right",      "middle",   "x1",          "x2",
                                            "left-down", "left-up", "right-down", "right-up", "middle-down", "middle-up",
                                            "x1-down",   "x1-up",   "x2-down",    "x2-up"};
@@ -1013,7 +1020,7 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
         step.end_hold_ms = duration("endHoldMs");
         if (step.type == "background-drag") {
             fields({"targetTitle", "targetPid", "targetWindowId"});
-            step.target = optional_target_options(step_json);
+            step.target = required_target_options(step_json);
         } else {
             fields({"modifiers"});
             step.modifiers = optional_string(step_json, "modifiers", "");
@@ -1023,7 +1030,7 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
     } else if (step.type == "background-screenshot") {
         fields({"output", "targetTitle", "targetPid", "targetWindowId"});
         step.output_path = required_string(step_json, "output", "background-screenshot step");
-        step.target = optional_target_options(step_json);
+        step.target = required_target_options(step_json);
     } else if (step.type == "screenshot") {
         fields({"output"});
         step.output_path = required_string(step_json, "output", "screenshot step");
@@ -1034,6 +1041,11 @@ MacroStep parse_macro_step(const nlohmann::json& step_json, std::size_t index) {
         throw std::runtime_error{"unsupported macro step type: " + step.type};
     }
 
+    if (step.type == "screenshot" || step.type == "background-screenshot") {
+        const auto error = kiseki::platform::capture::image_output_path_error(step.output_path);
+        if (!error.empty())
+            throw std::runtime_error{error};
+    }
     for (const auto &[name, value] : step_json.items()) {
         if (!allowed.contains(name))
             throw std::runtime_error{context + " has unknown field '" + name + "'"};
@@ -1496,6 +1508,7 @@ Dependencies default_dependencies() {
                                                   kiseki::platform::session::BackgroundDesktopLaunchOptions{
                                                       .display = options.display,
                                                       .command = options.command,
+                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1505,6 +1518,7 @@ Dependencies default_dependencies() {
                                                 kiseki::platform::session::BackgroundDesktopScreenshotOptions{
                                                     .display = options.display,
                                                     .output_path = options.output_path,
+                                                    .state_directory = options.state_directory,
                                                 }),
                                             io, options.json);
             },
@@ -1514,6 +1528,7 @@ Dependencies default_dependencies() {
                                                   kiseki::platform::session::BackgroundDesktopTextOptions{
                                                       .display = options.display,
                                                       .text = options.text,
+                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1523,6 +1538,7 @@ Dependencies default_dependencies() {
                                                   kiseki::platform::session::BackgroundDesktopKeyOptions{
                                                       .display = options.display,
                                                       .key = options.key,
+                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -1534,6 +1550,7 @@ Dependencies default_dependencies() {
                                                       .x = options.x,
                                                       .y = options.y,
                                                       .click = options.click,
+                                                      .state_directory = options.state_directory,
                                                   }),
                                               io);
             },
@@ -2744,6 +2761,7 @@ int run(
 
     auto* background_desktop_launch = background_desktop->add_subcommand("launch", "Launch a command inside the background desktop");
     background_desktop_launch->add_option("--display", background_desktop_launch_options.display, "X11 display such as :99");
+    background_desktop_launch->add_option("--state-dir", background_desktop_launch_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_launch->add_option("--command", background_desktop_launch_options.command, "Shell command to launch")->required();
     background_desktop_launch->callback([&]() {
         if (!dependencies.background_desktop_launch) {
@@ -2769,6 +2787,7 @@ int run(
 
     auto* background_desktop_screenshot = background_desktop->add_subcommand("screenshot", "Capture the background desktop to an image file");
     background_desktop_screenshot->add_option("--display", background_desktop_screenshot_options.display, "X11 display such as :99");
+    background_desktop_screenshot->add_option("--state-dir", background_desktop_screenshot_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_screenshot->add_option("-o,--output", background_desktop_screenshot_options.output_path, "Output image path; .png writes PNG, .bmp writes BMP")->required();
     background_desktop_screenshot->add_flag("--json", background_desktop_screenshot_options.json, "Return capture metadata and pixel coordinates");
     background_desktop_screenshot->callback([&]() {
@@ -2782,6 +2801,7 @@ int run(
 
     auto* background_desktop_text = background_desktop->add_subcommand("text", "Type text into the background desktop");
     background_desktop_text->add_option("--display", background_desktop_text_options.display, "X11 display such as :99");
+    background_desktop_text->add_option("--state-dir", background_desktop_text_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_text->add_option("--text", background_desktop_text_options.text, "Text to type");
     background_desktop_text->add_option("--file", background_desktop_text_options.text_file, "UTF-8 text file to type");
     background_desktop_text->callback([&]() {
@@ -2809,6 +2829,7 @@ int run(
 
     auto* background_desktop_key = background_desktop->add_subcommand("key", "Tap a key in the background desktop");
     background_desktop_key->add_option("--display", background_desktop_key_options.display, "X11 display such as :99");
+    background_desktop_key->add_option("--state-dir", background_desktop_key_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_key->add_option("--key", background_desktop_key_options.key, "Key name")->required();
     background_desktop_key->callback([&]() {
         if (!dependencies.background_desktop_key) {
@@ -2821,6 +2842,7 @@ int run(
 
     auto* background_desktop_mouse = background_desktop->add_subcommand("mouse", "Move and optionally click in the background desktop");
     background_desktop_mouse->add_option("--display", background_desktop_mouse_options.display, "X11 display such as :99");
+    background_desktop_mouse->add_option("--state-dir", background_desktop_mouse_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_mouse->add_option("--x", background_desktop_mouse_options.x, "Background desktop X coordinate")->required();
     background_desktop_mouse->add_option("--y", background_desktop_mouse_options.y, "Background desktop Y coordinate")->required();
     background_desktop_mouse->add_option("--click", background_desktop_mouse_options.click, "none, left, right, middle, left-down, left-up, right-down, right-up, middle-down, or middle-up");
@@ -2897,6 +2919,7 @@ int run(
     background_desktop_stop_help->add_option("--state-dir", background_desktop_stop_options.state_directory, "Directory for background desktop state files");
     auto* background_desktop_launch_help = background_desktop_alias->add_subcommand("launch", "Launch a command inside the background desktop");
     background_desktop_launch_help->add_option("--display", background_desktop_launch_options.display, "X11 display such as :99");
+    background_desktop_launch_help->add_option("--state-dir", background_desktop_launch_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_launch_help->add_option("--command", background_desktop_launch_options.command, "Shell command to launch")->required();
     auto* background_desktop_status_help = background_desktop_alias->add_subcommand("status", "Report whether the Kiseki-started Xvfb display is running (read-only)");
     background_desktop_status_help->add_option("--display", background_desktop_status_options.display, "X11 display such as :99");
@@ -2904,17 +2927,21 @@ int run(
     background_desktop_status_help->add_flag("--json", background_desktop_status_options.json, "Print machine-readable status");
     auto* background_desktop_screenshot_help = background_desktop_alias->add_subcommand("screenshot", "Capture the background desktop to an image file");
     background_desktop_screenshot_help->add_option("--display", background_desktop_screenshot_options.display, "X11 display such as :99");
+    background_desktop_screenshot_help->add_option("--state-dir", background_desktop_screenshot_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_screenshot_help->add_option("-o,--output", background_desktop_screenshot_options.output_path, "Output image path; .png writes PNG, .bmp writes BMP")->required();
     background_desktop_screenshot_help->add_flag("--json", background_desktop_screenshot_options.json, "Return capture metadata and pixel coordinates");
     auto* background_desktop_text_help = background_desktop_alias->add_subcommand("text", "Type text into the background desktop");
     background_desktop_text_help->add_option("--display", background_desktop_text_options.display, "X11 display such as :99");
+    background_desktop_text_help->add_option("--state-dir", background_desktop_text_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_text_help->add_option("--text", background_desktop_text_options.text, "Text to type");
     background_desktop_text_help->add_option("--file", background_desktop_text_options.text_file, "UTF-8 text file to type");
     auto* background_desktop_key_help = background_desktop_alias->add_subcommand("key", "Tap a key in the background desktop");
     background_desktop_key_help->add_option("--display", background_desktop_key_options.display, "X11 display such as :99");
+    background_desktop_key_help->add_option("--state-dir", background_desktop_key_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_key_help->add_option("--key", background_desktop_key_options.key, "Key name")->required();
     auto* background_desktop_mouse_help = background_desktop_alias->add_subcommand("mouse", "Move and optionally click in the background desktop");
     background_desktop_mouse_help->add_option("--display", background_desktop_mouse_options.display, "X11 display such as :99");
+    background_desktop_mouse_help->add_option("--state-dir", background_desktop_mouse_options.state_directory, "Xvfb state and Xauthority directory");
     background_desktop_mouse_help->add_option("--x", background_desktop_mouse_options.x, "Background desktop X coordinate")->required();
     background_desktop_mouse_help->add_option("--y", background_desktop_mouse_options.y, "Background desktop Y coordinate")->required();
     background_desktop_mouse_help->add_option("--click", background_desktop_mouse_options.click, "none, left, right, middle, left-down, left-up, right-down, right-up, middle-down, or middle-up");
