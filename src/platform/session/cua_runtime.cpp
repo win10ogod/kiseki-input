@@ -447,10 +447,31 @@ OperationResult failure(const std::exception& error) {
 }
 }
 
-OperationResult cua_driver_command(const std::vector<std::string>& arguments) {
+OperationResult cua_driver_command(const std::vector<std::string>& arguments, bool stdio) {
     const auto binary = cua_driver_path();
     if (binary.empty()) return {.ok = false, .code = 2, .message = "", .error = "cua-driver was not found; run kiseki background cua setup"};
-    return result(driver(binary, arguments));
+    if (!stdio) return result(driver(binary, arguments));
+    std::vector<std::string> command{path_text(binary)};
+    command.insert(command.end(), arguments.begin(), arguments.end());
+    return result(detail::run_stdio(command));
+}
+
+OperationResult cua_tool_schemas(const std::string& tool) {
+    // "mcp" is the Driver CLI's dump-docs selector for tool metadata.
+    auto docs = cua_driver_command({"dump-docs", "--type", "mcp"});
+    if (!docs.ok) return docs;
+    try {
+        const auto catalog = json::parse(docs.message);
+        const auto& tools = catalog.at("tools").get_ref<const json::array_t&>();
+        if (tool.empty()) return docs;
+        for (const auto& entry : tools) {
+            if (entry.at("name") == tool) {
+                docs.message = entry.dump(2);
+                return docs;
+            }
+        }
+        return {.ok = false, .code = 64, .message = "", .error = "Unknown tool: " + tool};
+    } catch (const json::exception& e) { return failure(e); }
 }
 
 OperationResult cua_update(bool apply, bool force_check) {

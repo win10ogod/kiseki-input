@@ -195,7 +195,7 @@ kiseki background cua tools
 kiseki background cua call get_window_state --file request.json
 ```
 
-透過 `tools`、`describe`、`call` 與 `driver -- ...`，Kiseki 無須等待新封裝即可直接調用現代 `cua-driver`（`v0.73+`）工具與能力（例如 `delivery_mode`、`get_user_input_events`、`standard`/`bounded`/`unrestricted` 權限模式、游標主題、無外掛瀏覽器自動化與 `cua-driver mcp`）。詳細設定與停用自動更新選項請見 [docs/cua.md](docs/cua.md)。
+Kiseki 以 **Cua Driver 0.76.4** 為參考版本。用 `kiseki background cua catalog` 查詢已安裝的原生命令，`tools --json` 列出工具，`describe NAME --json` 取得參數格式。可透過 `call NAME --file -` 直接從管線傳入 JSON。詳見 [CUA 操作指南](docs/cua.md)。
 
 ---
 

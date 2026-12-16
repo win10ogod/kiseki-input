@@ -50,8 +50,8 @@ export KISEKI_CUA_SESSION="kiseki-task-<short-id>"
 | `daemon is not running` | Run `"$kiseki_exe" background cua setup` (or check custom `KISEKI_CUA_SOCKET` owner) |
 | `screenshot_context_missing` | Run `background cua state --pid "$pid" --window-id "$win_id" --output "$run_dir/frame.png"` right before the `x/y` action |
 | Tree truncated or screenshot downscaled (stderr warning) | Re-run `state` with `--max-elements`, `--query`, `--timeout-ms`, `--full-output`, or `--max-image-dimension 0` |
-| Session expired (5 min idle) | Kiseki automatically revives your named `KISEKI_CUA_SESSION` once; if still failing, run `background cua session start` |
-| `unknown argument` or need a newer upstream CUA tool (`scroll`, `run_steps`, `get_user_input_events`, etc.) | `"$kiseki_exe" background cua tools` → `describe <tool>` → `call <tool> --file request.json` (pass `session` inside JSON when needed) |
+| Named session expired | Kiseki retries once on a direct session rejection. Check the window before retrying any partially executed action. |
+| Unknown argument or a new Driver tool | `"$kiseki_exe" background cua tools --json` → `describe <tool> --json` → `call <tool> --file request.json` (pass `session` inside JSON when needed). Older Drivers can use `tools` and `describe <tool>`. |
 | Browser semantic automation | `"$kiseki_exe" background cua browser state\|prepare\|navigate\|click\|type\|dialog\|upload\|download\|pointer\|select --json ...` |
 | Draw multi-segment path | `"$kiseki_exe" background cua draw ...` (each segment is a press-drag-release batched via `run_steps`; not one held stroke) |
 | Screenshot only (skip tree walk) | `"$kiseki_exe" background cua screenshot --pid "$pid" --window-id "$win_id" --output "$run_dir/win.png"` (`.jpg`/`--format jpeg` only where Driver supports it, e.g. macOS 0.49.9) |
@@ -65,4 +65,4 @@ export KISEKI_CUA_SESSION="kiseki-task-<short-id>"
 - `setup`, `windows`, and `launch` prepare the workflow (install missing Driver over HTTPS TLS 1.2+, check updates at most once per 24 hours via cache, start daemon). `status` is read-only.
 - Kiseki-started installs/updates opt out of `cua-driver connect`, `cua-driver test`, shell PATH edits on update, and the Windows elevated logon task.
 - If `setup` reports a warning (e.g. offline update check), keep the warning in your report; an installed Driver remains usable.
-- Full contract and Driver 0.39–0.73+ details: [docs/cua.md](../../../docs/cua.md).
+- Full contract and Driver 0.76.4 details: [docs/cua.md](../../../docs/cua.md).

@@ -70,7 +70,7 @@ CUA Driver is the cross-platform optional provider line for background app opera
 
 CUA support is optional and runtime-detected. Installing `cua-driver` should not become a build requirement for Kiseki.
 
-- Preferred command surface: `kiseki background cua ...` (including `tools`, `describe`, `call`, and `driver -- ...` for immediate access to upstream `v0.73+` features such as `cua-driver mcp`, `delivery_mode`, `get_user_input_events`, and permission modes).
+- Keep the optional Driver under `kiseki background cua`. Discover the installed commands and tools through `catalog`, `tools` and `describe`. Forward new operations through `call` and `driver -- ...`.
 - Detect `cua-driver` from `PATH` or `KISEKI_CUA_DRIVER`; platform-specific default install locations are probed where known; automatic installation/updates enforce HTTPS-only TLS 1.2+ with private temporary staging and full opt-out controls (`--no-update`, `KISEKI_CUA_AUTO_UPDATE=0`).
 - Windows support requires CUA's installed driver in an interactive desktop session.
 - Linux uses the native Cua Driver backend and needs graphical Linux validation, not WSL-only proof.

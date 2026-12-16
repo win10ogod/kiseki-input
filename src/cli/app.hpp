@@ -223,6 +223,8 @@ struct CuaControlOptions {
     bool no_update = false;
     int startup_wait_ms = 30000;
     bool default_session = false;
+    bool json_schema = false;
+    bool stdio = false;
 };
 
 struct MacBackgroundStatusOptions {
